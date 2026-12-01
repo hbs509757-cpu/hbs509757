@@ -16,6 +16,43 @@ async function getAllowedIps() {
   try { return JSON.parse(rows[0].value); } catch { return []; }
 }
 
+function ipMatches(ip, pattern) {
+  if (pattern.endsWith('.*')) return ip.startsWith(pattern.slice(0, -1));
+  return ip === pattern;
+}
+
+async function getOfficeLocation() {
+  const { rows } = await db.query("SELECT value FROM cfg WHERE key = 'office_location'");
+  if (!rows[0]) return null;
+  try { return JSON.parse(rows[0].value); } catch { return null; }
+}
+
+function calcDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371000;
+  const toRad = x => x * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+async function checkLocation(req) {
+  const ip = getClientIp(req);
+  const allowedIps = await getAllowedIps();
+  const ipOk = allowedIps.length === 0 || allowedIps.some(p => ipMatches(ip, p));
+
+  const { lat, lng } = req.body || {};
+  let gpsOk = false;
+  if (lat != null && lng != null) {
+    const office = await getOfficeLocation();
+    if (office) {
+      const dist = calcDistance(parseFloat(lat), parseFloat(lng), office.lat, office.lng);
+      gpsOk = dist <= (office.radius || 500);
+    }
+  }
+
+  return { ok: ipOk || gpsOk, ip };
+}
+
 function todayStr() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -46,10 +83,9 @@ router.get('/today', requireAuth, async (req, res) => {
 // POST /api/punch/in
 router.post('/in', requireAuth, async (req, res) => {
   try {
-    const allowedIps = await getAllowedIps();
-    const ip = getClientIp(req);
-    if (allowedIps.length > 0 && !allowedIps.includes(ip)) {
-      return res.status(403).json({ data: null, error: '不在公司網路，無法打卡（IP: ' + ip + '）' });
+    const loc = await checkLocation(req);
+    if (!loc.ok) {
+      return res.status(403).json({ data: null, error: '不在公司範圍，無法打卡（請確認已連上公司 Wi-Fi 或開啟定位）' });
     }
     const date = todayStr();
     const time = timeStr();
@@ -57,7 +93,7 @@ router.post('/in', requireAuth, async (req, res) => {
       `INSERT INTO punch_records (user_id, date, in_time, in_ip)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (user_id, date) DO UPDATE SET in_time = $3, in_ip = $4`,
-      [req.user.id, date, time, ip]
+      [req.user.id, date, time, loc.ip]
     );
     res.json({ data: { time, isLate: time > '09:00' }, error: null });
   } catch (err) {
@@ -69,17 +105,16 @@ router.post('/in', requireAuth, async (req, res) => {
 // POST /api/punch/out
 router.post('/out', requireAuth, async (req, res) => {
   try {
-    const allowedIps = await getAllowedIps();
-    const ip = getClientIp(req);
-    if (allowedIps.length > 0 && !allowedIps.includes(ip)) {
-      return res.status(403).json({ data: null, error: '不在公司網路，無法打卡（IP: ' + ip + '）' });
+    const loc = await checkLocation(req);
+    if (!loc.ok) {
+      return res.status(403).json({ data: null, error: '不在公司範圍，無法打卡（請確認已連上公司 Wi-Fi 或開啟定位）' });
     }
     const date = todayStr();
     const time = timeStr();
     const { rowCount } = await db.query(
       `UPDATE punch_records SET out_time = $1, out_ip = $2
        WHERE user_id = $3 AND date = $4`,
-      [time, ip, req.user.id, date]
+      [time, loc.ip, req.user.id, date]
     );
     if (rowCount === 0) {
       return res.status(400).json({ data: null, error: '請先打上班卡' });

@@ -15,11 +15,11 @@ async function seed() {
   console.log('建立初始帳號…');
   const hash = await bcrypt.hash('12345', 10);
   const users = [
-    { name: '孟宏 Jason', email: 'jason@huibang.com', role: 'manager',   sort: 1, color: '#B9C9A8' },
-    { name: 'Sara',       email: 'sara@huibang.com',  role: 'manager',   sort: 2, color: '#EADFD3' },
-    { name: '宛汝',       email: 'wanru@huibang.com', role: 'planner',   sort: 3, color: '#F5C658' },
-    { name: '麗潔',       email: 'lijie@huibang.com', role: 'designer',  sort: 4, color: '#9ED3F0' },
-    { name: '佳勲',       email: 'jiaxun@huibang.com',role: 'designer',  sort: 5, color: '#B5DC8E' },
+    { name: '孟宏 Jason', email: '306465@gmail.com',       role: 'manager',   sort: 1, color: '#B9C9A8' },
+    { name: 'Sara',       email: 'acc@huibang.com.tw',    role: 'manager',   sort: 2, color: '#EADFD3' },
+    { name: '蔡宛汝',    email: 'wanru200708@gmail.com', role: 'planner',   sort: 3, color: '#F5C658' },
+    { name: '朱麗潔',    email: 'zj250173@gmail.com',    role: 'designer',  sort: 4, color: '#9ED3F0' },
+    { name: '蔡佳勲',    email: 'mnkkm69@gmail.com',     role: 'designer',  sort: 5, color: '#B5DC8E' },
   ];
   for (const u of users) {
     await db.query(

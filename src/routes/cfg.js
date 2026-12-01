@@ -4,7 +4,7 @@ const { requireAuth, requireManager } = require('../middleware/auth');
 
 const router = express.Router();
 
-const ALLOWED_KEYS = ['allowed_ips', 'announcement', 'work_rules', 'holidays'];
+const ALLOWED_KEYS = ['allowed_ips', 'office_location', 'announcement', 'work_rules', 'holidays'];
 
 // GET /api/cfg
 router.get('/', requireAuth, async (req, res) => {
