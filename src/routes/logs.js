@@ -18,6 +18,23 @@ function fmt(r, name) {
   };
 }
 
+// GET /api/logs/all?date=YYYY-MM-DD（主管專用）
+router.get('/all', requireAuth, async (req, res) => {
+  if (req.user.role !== 'manager') return res.status(403).json({ data: null, error: '無權查詢' });
+  const date = req.query.date;
+  if (!date) return res.status(400).json({ data: null, error: '請提供日期' });
+  try {
+    const { rows } = await db.query(
+      `SELECT l.*, u.name FROM work_logs l JOIN users u ON u.id = l.user_id WHERE l.date = $1 ORDER BY u.name, l.created_at`,
+      [date]
+    );
+    res.json({ data: rows.map(r => fmt(r)), error: null });
+  } catch (err) {
+    console.error('logs/all error', err);
+    res.status(500).json({ data: null, error: '伺服器錯誤' });
+  }
+});
+
 // GET /api/logs?userId=&date=
 router.get('/', requireAuth, async (req, res) => {
   try {
