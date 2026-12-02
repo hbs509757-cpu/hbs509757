@@ -165,14 +165,14 @@ router.put('/:id/reject', requireManager, async (req, res) => {
 
 // PUT /api/approvals/:id/resubmit  (本人)
 router.put('/:id/resubmit', requireAuth, async (req, res) => {
-  const { note } = req.body;
+  const { note, title } = req.body;
   try {
     const { rowCount } = await db.query(
       `UPDATE approvals
        SET status='pending', resolver=NULL, resolved_at=NULL, reason=NULL,
-           note=$1, resubmit_count=resubmit_count+1
+           note=$1, title=COALESCE($4, title), resubmit_count=resubmit_count+1
        WHERE id=$2 AND submitted_by=$3 AND status='rejected'`,
-      [note || null, req.params.id, req.user.id]
+      [note || null, req.params.id, req.user.id, title || null]
     );
     if (!rowCount) return res.status(404).json({ data: null, error: '找不到可重送的簽核單' });
     const a = await getApproval(req.params.id);
@@ -225,6 +225,59 @@ router.post('/:id/comments', requireAuth, async (req, res) => {
     });
   } catch (err) {
     console.error('approvals comment error', err);
+    res.status(500).json({ data: null, error: '伺服器錯誤' });
+  }
+});
+
+// PUT /api/approvals/:id — 編輯待簽核申請 (本人 or 主管)
+router.put('/:id', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query('SELECT submitted_by, status FROM approvals WHERE id=$1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ data: null, error: '找不到此簽核單' });
+    if (rows[0].submitted_by !== req.user.id && req.user.role !== 'manager') {
+      return res.status(403).json({ data: null, error: '無權修改此簽核單' });
+    }
+    if (rows[0].status !== 'pending' && req.user.role !== 'manager') {
+      return res.status(400).json({ data: null, error: '已簽核的申請無法修改' });
+    }
+    const { type, title, project, note, items } = req.body;
+    await db.query(
+      `UPDATE approvals SET type=COALESCE($1,type), title=COALESCE($2,title),
+       project=COALESCE($3,project), note=COALESCE($4,note) WHERE id=$5`,
+      [type || null, title || null, project || null, note || null, req.params.id]
+    );
+    if (items && typeof items === 'object') {
+      await db.query('DELETE FROM approval_items WHERE approval_id=$1', [req.params.id]);
+      for (const [k, v] of Object.entries(items)) {
+        await db.query(
+          'INSERT INTO approval_items (approval_id, field_key, field_value) VALUES ($1,$2,$3)',
+          [req.params.id, k, v != null ? String(v) : null]
+        );
+      }
+    }
+    const a = await getApproval(req.params.id);
+    const [its, comments] = await Promise.all([getItems(a.id), getComments(a.id)]);
+    res.json({ data: formatApproval(a, its, comments), error: null });
+  } catch (err) {
+    console.error('approvals PUT error', err);
+    res.status(500).json({ data: null, error: '伺服器錯誤' });
+  }
+});
+
+// DELETE /api/approvals/:id — 取消（本人 or 主管）
+router.delete('/:id', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await db.query('SELECT submitted_by, status FROM approvals WHERE id=$1', [req.params.id]);
+    if (!rows[0]) return res.status(404).json({ data: null, error: '找不到此簽核單' });
+    const canDel = rows[0].submitted_by === req.user.id || req.user.role === 'manager';
+    if (!canDel) return res.status(403).json({ data: null, error: '無權取消此簽核單' });
+    if (rows[0].status !== 'pending' && req.user.role !== 'manager') {
+      return res.status(400).json({ data: null, error: '非待簽核狀態無法取消' });
+    }
+    await db.query('DELETE FROM approvals WHERE id=$1', [req.params.id]);
+    res.json({ data: 'deleted', error: null });
+  } catch (err) {
+    console.error('approvals DELETE error', err);
     res.status(500).json({ data: null, error: '伺服器錯誤' });
   }
 });

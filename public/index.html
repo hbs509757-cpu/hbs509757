@@ -340,6 +340,40 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       if (cb) cb();
     });
   }
+  function approvalFromApi(r) {
+    if (r.submittedBy) userIdCache[r.submittedBy.name] = r.submittedBy.id;
+    var obj = {
+      id: r.id,
+      type: r.type || '',
+      title: r.title || '',
+      project: r.project || '',
+      from: r.submittedBy ? r.submittedBy.name : '',
+      status: r.status || 'pending',
+      ts: r.createdAt ? new Date(r.createdAt).getTime() : Date.now(),
+      date: r.createdAt ? md(r.createdAt.slice(0, 10)) : '',
+      by: r.resolver ? r.resolver.name : '',
+      reason: r.reason || '',
+      note: r.note || '',
+      remindCount: r.remindCount || 0,
+      remindedTs: r.remindedAt ? new Date(r.remindedAt).getTime() : 0,
+      remindedAt: r.remindedAt ? hm(new Date(r.remindedAt)) : ''
+    };
+    if (r.type === '休假申請') {
+      obj.leaveDate = (r.items && r.items.leaveDate) || '';
+      obj.kind = (r.items && r.items.kind) || '特休';
+      obj.span = (r.items && r.items.span) || '整天';
+      obj.reasonText = (r.items && r.items.reasonText) || '';
+    } else {
+      try { obj.images = (r.items && r.items.imagesJson) ? JSON.parse(r.items.imagesJson) : []; } catch(e) { obj.images = []; }
+    }
+    return obj;
+  }
+  function loadApprovals(cb) {
+    apiCall('GET', '/approvals', null, function(err, j) {
+      if (!err && j && j.data) { DB.approvals = j.data.map(approvalFromApi); save(); }
+      if (cb) cb();
+    });
+  }
   var BASE = [
     { email: '306465@gmail.com', id: '孟宏 Jason', full: '孟宏 Jason', role: '主管', avatarColor: '#B9C9A8' },
     { email: 'acc@huibang.com.tw', id: 'Sara', full: 'Sara', role: '主管', avatarColor: '#EADFD3' },
@@ -1163,14 +1197,14 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
         userIdCache[S.me] = u.id;
         try { localStorage.setItem('hbm_me', S.me); } catch(e) {}
         S.tab = 'home'; S.view = null; S.f = {}; checkIp();
-        loadUserIds(function() { loadLogs(function() { loadDraws(render); }); });
+        loadUserIds(function() { loadLogs(function() { loadDraws(function() { loadApprovals(render); }); }); });
       });
     },
     register: function () { var n = val('rgName').trim(), r = val('rgRole'), hd = val('rgHire'), em = val('rgEmail').trim(), pw = val('rgPw'); if (!n || !hd || !em) return toast('請填寫所有欄位'); if (!/^\S+@\S+\.\S+$/.test(em)) return toast('Email 格式不對'); if (pw.length < 8 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) return toast('密碼至少 8 碼，要有英文和數字'); if (allAcc().some(function (a) { return a.email.toLowerCase() === em.toLowerCase(); })) return toast('這個 Email 已經註冊過'); if (allAcc().some(function (a) { return a.id === n; })) return toast('這個名字已經有人用了');
       DB.accounts.push({ email: em, id: n, full: n, role: r, hire: hd, pw: pw }); DB.hire[n] = hd; var co = DB.rooms.filter(function (x) { return x.company; })[0]; if (co && co.members.indexOf(n) < 0) co.members.push(n); save(); S.me = n; try { localStorage.setItem('hbm_me', n); } catch (e) {} S.f = {}; checkIp(); render(); },
     logout: function () { S.me = null; S.menu = false; S.view = null; try { localStorage.removeItem('hbm_me'); localStorage.removeItem('hb_token'); } catch (e) {} render(); },
     menu: function () { S.menu = !S.menu; if (S.menu && S.ipState !== 'ok') checkIp(); render(); },
-    tab: function (v) { S.tab = v; S.view = null; S.menu = false; S.conf = null; S._top = true; if (v === 'log') { if (isMgr()) loadAllLogs(S.f.progDay || dkey()); else loadLogs(render); } else if (v === 'draw') { loadDraws(render); return; } render(); },
+    tab: function (v) { S.tab = v; S.view = null; S.menu = false; S.conf = null; S._top = true; if (v === 'log') { if (isMgr()) loadAllLogs(S.f.progDay || dkey()); else loadLogs(render); } else if (v === 'draw') { loadDraws(render); return; } else if (v === 'home') { loadApprovals(render); return; } render(); },
     go: function (v) { S.view = v; S.menu = false; S.conf = null; S._top = true; if (v === 'settings') checkIp(); render(); },
     back: function () { if (S.view === 'settings' && S.f._fromTeam) { S.view = 'teamPunch'; } else S.view = null; S.f.atOpen = false; S.f.cf = null; S.f.msgSel = null; S.f.replyTo = null; S.conf = null; S._top = true; render(); },
     recheck: function () { checkIp(); render(); },
@@ -1208,19 +1242,66 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     // 簽核
     apForm: function (v) { S.f.apShow = v || null; render(); },
     apImgDel: function (v) { S.f.ap.images.splice(+v, 1); render(); },
-    apSubmit: function () { var f = S.f.ap; if (!f.project.trim()) return toast('請選擇或輸入專案'); if (!f.title.trim()) return toast('請填寫簽核內容'); if (f.type === '請款' && !(f.images || []).length) return toast('請款需要上傳至少一張單據照片');
-      DB.approvals.unshift({ id: uid(), ts: Date.now(), type: f.type, title: f.project.trim() + '｜' + f.title.trim(), project: f.project.trim(), from: S.me, date: md(dkey()), status: 'pending', images: f.images || [] }); S.f.ap = null; S.f.apShow = null; save(); toast('已送出簽核'); render(); },
-    lvSubmit: function () { var f = S.f.lv; if (!f || !f.date) return toast('請選擇休假日期');
-      DB.approvals.unshift({ id: uid(), ts: Date.now(), type: '休假申請', title: S.me + ' ' + md(f.date) + ' ' + f.kind + '（' + f.span + '）', from: S.me, date: md(dkey()), status: 'pending', leaveDate: f.date, kind: f.kind, span: f.span, reasonText: f.reason || '' }); S.f.lv = null; S.f.apShow = null; save(); toast('休假申請已送出'); render(); },
-    apApprove: function (v) { var a = ap(v); a.status = 'approved'; a.by = S.me; save(); toast('已簽核'); render(); },
-    apReject: function (v) { var r = val('rejReason').trim(); if (!r) return toast('請填寫退回原因'); var a = ap(v); a.status = 'rejected'; a.by = S.me; a.reason = r; S.f.rejId = null; save(); render(); },
-    apRemind: function (v) { var a = ap(v); a.remindedTs = Date.now(); a.remindedAt = hm(); a.remindCount = (a.remindCount || 0) + 1; save(); toast('已提醒主管簽核'); render(); },
-    apCancel: function (v) { DB.approvals = DB.approvals.filter(function (a) { return String(a.id) !== String(v); }); S.conf = null; save(); render(); },
+    apSubmit: function () {
+      var f = S.f.ap; if (!f.project.trim()) return toast('請選擇或輸入專案'); if (!f.title.trim()) return toast('請填寫簽核內容'); if (f.type === '請款' && !(f.images || []).length) return toast('請款需要上傳至少一張單據照片');
+      var d2 = { id: uid(), ts: Date.now(), type: f.type, title: f.project.trim() + '｜' + f.title.trim(), project: f.project.trim(), from: S.me, date: md(dkey()), status: 'pending', images: f.images || [] };
+      DB.approvals.unshift(d2); S.f.ap = null; S.f.apShow = null; save(); toast('已送出簽核'); render();
+      var body = { type: f.type, title: d2.title, project: d2.project };
+      if (f.images && f.images.length) body.items = { imagesJson: JSON.stringify(f.images) };
+      apiCall('POST', '/approvals', body, function(e, j) { if (!e && j && j.data) { d2.id = j.data.id; save(); } });
+    },
+    lvSubmit: function () {
+      var f = S.f.lv; if (!f || !f.date) return toast('請選擇休假日期');
+      var d2 = { id: uid(), ts: Date.now(), type: '休假申請', title: S.me + ' ' + md(f.date) + ' ' + f.kind + '（' + f.span + '）', from: S.me, date: md(dkey()), status: 'pending', leaveDate: f.date, kind: f.kind, span: f.span, reasonText: f.reason || '' };
+      DB.approvals.unshift(d2); S.f.lv = null; S.f.apShow = null; save(); toast('休假申請已送出'); render();
+      apiCall('POST', '/approvals', { type: '休假申請', title: d2.title, items: { leaveDate: f.date, kind: f.kind, span: f.span, reasonText: f.reason || '' } }, function(e, j) { if (!e && j && j.data) { d2.id = j.data.id; save(); } });
+    },
+    apApprove: function (v) {
+      var a = ap(v); a.status = 'approved'; a.by = S.me; save(); toast('已簽核'); render();
+      if (typeof a.id === 'number') apiCall('PUT', '/approvals/' + a.id + '/approve', null, function(e, j) { if (!e && j && j.data) { var fr = approvalFromApi(j.data); a.status = fr.status; a.by = fr.by; save(); render(); } });
+    },
+    apReject: function (v) {
+      var r = val('rejReason').trim(); if (!r) return toast('請填寫退回原因');
+      var a = ap(v); a.status = 'rejected'; a.by = S.me; a.reason = r; S.f.rejId = null; save(); render();
+      if (typeof a.id === 'number') apiCall('PUT', '/approvals/' + a.id + '/reject', { reason: r }, function(){});
+    },
+    apRemind: function (v) {
+      var a = ap(v); a.remindedTs = Date.now(); a.remindedAt = hm(); a.remindCount = (a.remindCount || 0) + 1; save(); toast('已提醒主管簽核'); render();
+      if (typeof a.id === 'number') apiCall('POST', '/approvals/' + a.id + '/remind', null, function(){});
+    },
+    apCancel: function (v) {
+      var a = ap(v); var aid = a && a.id;
+      DB.approvals = DB.approvals.filter(function (x) { return String(x.id) !== String(v); }); S.conf = null; save(); render();
+      if (typeof aid === 'number') apiCall('DELETE', '/approvals/' + aid, null, function(){});
+    },
     apDrop: function (v) { A.apCancel(v); },
-    apResubmit: function (v) { var a = ap(v); var t = val('re_t_' + v).trim(); if (!t) return toast('簽核內容不能空白'); a.title = t; a.note = val('re_n_' + v).trim(); a.status = 'pending'; a.date = md(dkey()); a.prevReason = a.reason; a.reason = ''; a.by = ''; if (S.f.edits) delete S.f.edits[v]; save(); toast('已重新送出'); render(); },
+    apResubmit: function (v) {
+      var a = ap(v); var t = val('re_t_' + v).trim(); if (!t) return toast('簽核內容不能空白');
+      var note = val('re_n_' + v).trim();
+      a.title = t; a.note = note; a.status = 'pending'; a.date = md(dkey()); a.prevReason = a.reason; a.reason = ''; a.by = '';
+      if (S.f.edits) delete S.f.edits[v]; save(); toast('已重新送出'); render();
+      if (typeof a.id === 'number') apiCall('PUT', '/approvals/' + a.id + '/resubmit', { note: note, title: t }, function(){});
+    },
     apEditStart: function (v) { S.f.apEditId = v; S.conf = null; render(); },
     apEditCancel: function () { S.f.apEditId = null; render(); },
-    apEditSave: function (v) { var a = ap(v); if (!a) return; if (a.type === '休假申請') { var d = val('ape_date'), sp = val('ape_span'), kd = val('ape_kind'), rs = val('ape_reason'); if (!d) return toast('請選擇休假日期'); a.leaveDate = d; a.span = sp; a.kind = kd; a.reasonText = rs; a.title = a.from + ' ' + md(d) + ' ' + kd + '（' + sp + '）'; } else { var tp = val('ape_type'), pj = val('ape_proj').trim(), tt = val('ape_title').trim(); if (!pj) return toast('請選擇或輸入專案'); if (!tt) return toast('請填寫簽核內容'); a.type = tp; a.project = pj; a.title = pj + '｜' + tt; } S.f.apEditId = null; save(); toast('已更新'); render(); },
+    apEditSave: function (v) {
+      var a = ap(v); if (!a) return;
+      var body = {};
+      if (a.type === '休假申請') {
+        var d = val('ape_date'), sp = val('ape_span'), kd = val('ape_kind'), rs = val('ape_reason');
+        if (!d) return toast('請選擇休假日期');
+        a.leaveDate = d; a.span = sp; a.kind = kd; a.reasonText = rs;
+        a.title = a.from + ' ' + md(d) + ' ' + kd + '（' + sp + '）';
+        body = { title: a.title, items: { leaveDate: d, kind: kd, span: sp, reasonText: rs } };
+      } else {
+        var tp = val('ape_type'), pj = val('ape_proj').trim(), tt = val('ape_title').trim();
+        if (!pj) return toast('請選擇或輸入專案'); if (!tt) return toast('請填寫簽核內容');
+        a.type = tp; a.project = pj; a.title = pj + '｜' + tt;
+        body = { type: tp, title: a.title, project: pj };
+      }
+      S.f.apEditId = null; save(); toast('已更新'); render();
+      if (typeof a.id === 'number') apiCall('PUT', '/approvals/' + a.id, body, function(){});
+    },
     ss: function () { ssCapture(); },
     ssCancel: function () { S.f.ssImg = null; var ssEl = document.getElementById('ssOverlay'); if (ssEl) { ssEl.style.display = 'none'; ssEl.innerHTML = ''; } render(); },
     ssPen: function (v) { ssColor = v; toast(v === '#E3181F' ? '● 切換為紅色' : '● 切換為藍色'); },
