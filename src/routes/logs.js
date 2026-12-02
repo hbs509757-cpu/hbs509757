@@ -61,8 +61,8 @@ router.get('/', requireAuth, async (req, res) => {
 // POST /api/logs
 router.post('/', requireAuth, async (req, res) => {
   const { date, project, content, progress, qty } = req.body;
-  if (!date || !project || !content) {
-    return res.status(400).json({ data: null, error: '請填寫日期、專案和工作內容' });
+  if (!date) {
+    return res.status(400).json({ data: null, error: '請提供日期' });
   }
   try {
     const { rows } = await db.query(
@@ -80,9 +80,6 @@ router.post('/', requireAuth, async (req, res) => {
 // PUT /api/logs/:id
 router.put('/:id', requireAuth, async (req, res) => {
   const { project, content, progress, qty } = req.body;
-  if (!project || !content) {
-    return res.status(400).json({ data: null, error: '請填寫專案和工作內容' });
-  }
   try {
     const { rows, rowCount } = await db.query(
       `UPDATE work_logs SET project=$1, content=$2, progress=$3, qty=$4

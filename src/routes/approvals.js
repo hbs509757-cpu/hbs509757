@@ -2,6 +2,20 @@ const express = require('express');
 const db = require('../db');
 const { requireAuth, requireManager } = require('../middleware/auth');
 
+async function notifyManagers(title, body) {
+  try {
+    const { sendPushToUsers } = require('./push');
+    const { rows } = await db.query("SELECT id FROM users WHERE role='manager' AND active=true");
+    if (rows.length) await sendPushToUsers(rows.map(r => r.id), { title, body, tag: 'approval' });
+  } catch (e) {}
+}
+async function notifyUser(userId, title, body) {
+  try {
+    const { sendPushToUsers } = require('./push');
+    await sendPushToUsers([userId], { title, body, tag: 'approval-result' });
+  } catch (e) {}
+}
+
 const router = express.Router();
 
 function userRow(r) {
@@ -117,6 +131,8 @@ router.post('/', requireAuth, async (req, res) => {
     }
     const a = await getApproval(aid);
     const [its, comments] = await Promise.all([getItems(aid), getComments(aid)]);
+    // 通知主管有新待簽核
+    notifyManagers('新簽核申請', req.user.name + '：' + title.slice(0, 50));
     res.status(201).json({ data: formatApproval(a, its, comments), error: null });
   } catch (err) {
     console.error('approvals POST error', err);
@@ -136,6 +152,8 @@ router.put('/:id/approve', requireManager, async (req, res) => {
     if (!rowCount) return res.status(404).json({ data: null, error: '找不到待審核的簽核單' });
     const a = await getApproval(req.params.id);
     const [its, comments] = await Promise.all([getItems(a.id), getComments(a.id)]);
+    // 通知申請人已簽核
+    if (a.submitted_by) notifyUser(a.submitted_by, '已簽核', (a.title || '').slice(0, 50) + ' — 通過');
     res.json({ data: formatApproval(a, its, comments), error: null });
   } catch (err) {
     console.error('approvals approve error', err);
@@ -156,6 +174,8 @@ router.put('/:id/reject', requireManager, async (req, res) => {
     if (!rowCount) return res.status(404).json({ data: null, error: '找不到待審核的簽核單' });
     const a = await getApproval(req.params.id);
     const [its, comments] = await Promise.all([getItems(a.id), getComments(a.id)]);
+    // 通知申請人被退回
+    if (a.submitted_by) notifyUser(a.submitted_by, '簽核被退回', (a.title || '').slice(0, 40) + ' — ' + reason.slice(0, 30));
     res.json({ data: formatApproval(a, its, comments), error: null });
   } catch (err) {
     console.error('approvals reject error', err);

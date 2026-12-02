@@ -70,6 +70,7 @@ main.inroom { padding-bottom: calc(var(--sb) + 150px); }
 textarea.inp, .field textarea { min-height: 64px; resize: vertical; line-height: 1.5; }
 .ro { min-height: 44px; display: flex; align-items: center; padding: 0 12px; border-radius: 12px; background: #F5EDE4; color: var(--ink); font-weight: 700; font-size: 16px; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
 .pill { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; border: none; text-decoration: none; }
 .p-ok { background: var(--ok-bg); color: var(--ok); } .p-bad { background: var(--bad-bg); color: var(--bad); } .p-wait { background: #FFF4D6; color: #6B4A00; } .p-info { background: var(--blue-bg); color: var(--blue); } .p-soft { background: var(--soft); color: var(--accent-ink); } .p-gray { background: #F1E7DC; color: #5C4636; }
 .list { display: flex; flex-direction: column; gap: 8px; }
@@ -259,6 +260,10 @@ html.desk .bub { max-width: 60%; }
 html.desk .mimg { max-width: 360px; max-height: 360px; }
 html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
 </style>
+<!-- Vercel Web Analytics -->
+<script defer src="/_vercel/analytics/script.js"></script>
+<!-- Vercel Speed Insights -->
+<script defer src="/_vercel/speed-insights/script.js"></script>
 </head>
 <body>
 <div class="app" id="app"></div>
@@ -288,8 +293,19 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   function loadLogs(cb) {
     apiCall('GET', '/logs', null, function(err, j) {
       if (!err && j && j.data) {
-        DB.logs = j.data.map(logFromApi);
+        var apiLogs = j.data.map(logFromApi);
+        // 保留本地未同步的項目（UUID 字串 ID），避免蓋掉還沒傳到 API 的資料
+        var localOnly = DB.logs.filter(function(l) { return typeof l.id !== 'number'; });
+        DB.logs = apiLogs.concat(localOnly);
         save();
+        // 自動重試：有內容但還沒進 API 的資料，補傳一次
+        localOnly.forEach(function(l) {
+          if ((l.project||'').trim() || (l.task||'').trim()) {
+            apiCall('POST', '/logs', { date: l.date, project: l.project, content: l.task, progress: l.progress, qty: l.note }, function(e2, j2) {
+              if (!e2 && j2 && j2.data) { l.id = j2.data.id; save(); }
+            });
+          }
+        });
       }
       if (cb) cb();
     });
@@ -336,7 +352,27 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   }
   function loadUserIds(cb) {
     apiCall('GET', '/users', null, function(err, j) {
-      if (!err && j && j.data) { j.data.forEach(function(u) { userIdCache[u.name] = u.id; }); }
+      if (!err && j && j.data) {
+        j.data.forEach(function(u) { userIdCache[u.name] = u.id; });
+        // 動態更新 ORDER 和 MAKERS
+        var sorted = j.data.slice().sort(function(a, b) { return (a.sortOrder || 99) - (b.sortOrder || 99); });
+        ORDER = sorted.map(function(u) { return u.name; });
+        MAKERS = sorted.filter(function(u) { return u.role === 'designer'; }).map(function(u) { return u.name; });
+        // 同步 BASE 的顏色/角色，新使用者寫入 DB.accounts
+        j.data.forEach(function(u) {
+          var chRole = ROLE_MAP[u.role] || u.role;
+          var inBase = BASE.filter(function(b) { return b.email && b.email.toLowerCase() === u.email.toLowerCase(); })[0];
+          if (inBase) {
+            if (u.avatarColor) inBase.avatarColor = u.avatarColor;
+            inBase.role = chRole;
+          } else {
+            var ex = DB.accounts.filter(function(a) { return a.email && a.email.toLowerCase() === u.email.toLowerCase(); })[0];
+            if (!ex) DB.accounts.push({ email: u.email, id: u.name, full: u.name, role: chRole, avatarColor: u.avatarColor || '' });
+            else { ex.id = u.name; ex.full = u.name; ex.role = chRole; if (u.avatarColor) ex.avatarColor = u.avatarColor; }
+          }
+        });
+        save();
+      }
       if (cb) cb();
     });
   }
@@ -356,7 +392,10 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       note: r.note || '',
       remindCount: r.remindCount || 0,
       remindedTs: r.remindedAt ? new Date(r.remindedAt).getTime() : 0,
-      remindedAt: r.remindedAt ? hm(new Date(r.remindedAt)) : ''
+      remindedAt: r.remindedAt ? hm(new Date(r.remindedAt)) : '',
+      priority: r.priority || '中',
+      deadline: r.deadline ? r.deadline.slice(0, 10) : '',
+      comments: (r.comments || []).map(function(c) { return { id: c.id, text: c.text, by: c.user ? c.user.name : '', at: c.createdAt ? hm(new Date(c.createdAt)) : '' }; })
     };
     if (r.type === '休假申請') {
       obj.leaveDate = (r.items && r.items.leaveDate) || '';
@@ -374,6 +413,65 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       if (cb) cb();
     });
   }
+  var noteApiT;
+  function loadMtg(cb) {
+    var pending = 4;
+    function done() { if (--pending === 0) { save(); if (cb) cb(); } }
+    apiCall('GET', '/mtg/projects', null, function(err, jp) {
+      if (!err && jp && jp.data) { DB.mtg.projects = jp.data.map(function(p) { return { id: p.id, name: p.name, owner: p.owner||'', designer: p.designer||'', status: p.status, plan: p.plan||'', links: p.links||[] }; }); }
+      done();
+    });
+    apiCall('GET', '/mtg/meetings', null, function(err2, jm) {
+      if (!err2 && jm && jm.data) { DB.mtg.meetings = jm.data.map(function(m) { return { id: m.id, date: m.date, time: m.time||'09:30', place: m.place||'辦公室', topic: m.topic||'', attendees: m.attendees||[], held: m.held, cancelReason: m.cancel_reason||'' }; }); }
+      done();
+    });
+    apiCall('GET', '/mtg/todos', null, function(err3, jt) {
+      if (!err3 && jt && jt.data) { DB.mtg.todos = jt.data.map(function(t) { return { id: t.id, pid: t.project_id, who: t.assignee, text: t.text, since: t.since||'', done: t.done, doneIn: t.done_in_meeting_id||'' }; }); }
+      done();
+    });
+    apiCall('GET', '/mtg/notes', null, function(err4, jn) {
+      if (!err4 && jn && jn.data) { DB.mtg.notes = jn.data; }
+      done();
+    });
+  }
+  function loadChat(cb) {
+    apiCall('GET', '/chat/rooms', null, function(err, j) {
+      if (!err && j && j.data) {
+        j.data.forEach(function(r) {
+          var ex = DB.rooms.filter(function(x) { return x.id == r.id; })[0];
+          if (!ex) {
+            DB.rooms.unshift({ id: r.id, name: r.name, company: !!r.isCompany, driveUrl: r.driveUrl || '',
+              createdBy: r.createdBy || '', members: r.members, favBy: [], mutedBy: [],
+              reads: {}, pins: [], accounts: [], sites: [], notes: [], msgs: [] });
+          } else {
+            ex.id = r.id; ex.name = r.name; ex.members = r.members;
+            ex.driveUrl = r.driveUrl || ''; ex.createdBy = r.createdBy || '';
+          }
+        });
+        save();
+      }
+      if (cb) cb();
+    });
+  }
+  function urlBase64ToUint8Array(b64) {
+    var p = b64.replace(/-/g, '+').replace(/_/g, '/');
+    while (p.length % 4) p += '=';
+    var r = atob(p); var arr = new Uint8Array(r.length);
+    for (var i = 0; i < r.length; i++) arr[i] = r.charCodeAt(i);
+    return arr;
+  }
+  function subscribePush() {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || location.protocol !== 'https:') return;
+    apiCall('GET', '/push/vapid-public-key', null, function(err, j) {
+      if (err || !j || !j.data) return;
+      var key = j.data;
+      navigator.serviceWorker.ready.then(function(reg) {
+        reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(key) })
+          .then(function(sub) { var s = sub.toJSON(); apiCall('POST', '/push/subscribe', { endpoint: s.endpoint, keys: s.keys }, function(){}); })
+          .catch(function(){});
+      });
+    });
+  }
   var BASE = [
     { email: '306465@gmail.com', id: '孟宏 Jason', full: '孟宏 Jason', role: '主管', avatarColor: '#B9C9A8' },
     { email: 'acc@huibang.com.tw', id: 'Sara', full: 'Sara', role: '主管', avatarColor: '#EADFD3' },
@@ -381,8 +479,8 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     { email: 'zj250173@gmail.com', id: '麗潔', full: '朱麗潔', role: '美編', avatarColor: '#9ED3F0' },
     { email: 'mnkkm69@gmail.com', id: '佳勲', full: '蔡佳勲', role: '美編', avatarColor: '#B5DC8E' }
   ];
-  var ORDER = ['孟宏 Jason', 'Sara', '宛汝', '麗潔', '佳勲'];
-  var MAKERS = ['麗潔', '佳勲'];
+  var ORDER = BASE.map(function(b) { return b.id; });
+  var MAKERS = BASE.filter(function(b) { return b.role === '美編'; }).map(function(b) { return b.id; });
   var WORK_IN = 9 * 60, WORK_OUT = 18 * 60;
   var H = [
     ['2026-12-25', '2026-12-27', '行憲紀念日'], ['2027-01-01', '2027-01-03', '元旦'], ['2027-02-04', '2027-02-10', '春節'],
@@ -401,7 +499,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   dflt('accounts', []); dflt('pw', {}); dflt('hire', {}); dflt('usedBefore', {}); dflt('punch', {}); dflt('approvals', []); dflt('events', []);
   dflt('logs', []); dflt('quick', {}); dflt('draws', []); dflt('mentions', []);
   function nextWedKey() { var d = new Date(); d.setHours(0, 0, 0, 0); while (d.getDay() !== 3) d.setDate(d.getDate() + 1); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
-  dflt('mtg', { projects: [], meetings: [{ id: 'm' + Date.now(), date: nextWedKey(), time: '09:30', place: '辦公室', topic: '各專案執行進度及規劃', attendees: ['孟宏 Jason', '宛汝', '麗潔', '佳勲'] }], notes: {}, todos: [] });
+  dflt('mtg', { projects: [], meetings: [], notes: {}, todos: [] });
   dflt('cfg', { ips: ['36.237.204.79'], weather: '無', rules: RULES0.slice() });
   dflt('rooms', [{ id: 'r1', name: '惠邦創意行銷', company: true, members: ORDER.slice(), driveUrl: '', createdBy: '', favBy: [], mutedBy: [], reads: {}, pins: [], notes: [], accounts: [], sites: [], msgs: [{ id: 's0', sys: true, text: '全公司群組，各專案群組請按「新聊天」建立', t: Date.now() }] }]);
   var saveT;
@@ -426,9 +524,10 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   function mdw(k) { return md(k) + '（' + WD[dOf(k).getDay()] + '）'; }
   function stamp() { var d = new Date(); return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hm(d); }
   function safeUrl(u) { u = String(u || '').trim(); if (!u) return ''; if (!/^https?:\/\//i.test(u)) u = 'https://' + u; return /^https?:\/\/[^\s"<>]+$/i.test(u) ? u : ''; }
-  function descRender(s) { if (!s) return ''; var r = '', i = 0, buf = ''; while (i < s.length) { if (s[i] === '*' && s[i+1] === '*') { var e1 = s.indexOf('**', i+2); if (e1 > i+2) { r += esc(buf) + '<strong>' + esc(s.slice(i+2, e1)) + '</strong>'; buf = ''; i = e1+2; continue; } } if (s[i] === '{' && s[i+1] === 'r' && s[i+2] === ':') { var e2 = s.indexOf('}', i+3); if (e2 > i+3) { r += esc(buf) + '<span style="color:#E3181F">' + esc(s.slice(i+3, e2)) + '</span>'; buf = ''; i = e2+1; continue; } } if (s[i] === '[') { var tb = s.indexOf(']', i+1); if (tb > i && s[tb+1] === '(') { var ub = s.indexOf(')', tb+2); if (ub > tb+2) { var lt = s.slice(i+1,tb), sf = safeUrl(s.slice(tb+2,ub)); r += esc(buf) + (sf ? '<a href="' + sf + '" target="_blank" rel="noopener">' + esc(lt) + '</a>' : esc(lt)); buf = ''; i = ub+1; continue; } } } buf += s[i]; i++; } return r + esc(buf); }
-  function fmtWrap(id, pre, suf) { var el = document.getElementById(id); if (!el) return; var s = el.selectionStart, e = el.selectionEnd, sel = el.value.slice(s, e) || '文字'; el.value = el.value.slice(0, s) + pre + sel + suf + el.value.slice(e); el.selectionStart = s + pre.length; el.selectionEnd = s + pre.length + sel.length; el.focus(); }
-  function fmtLink(id) { var el = document.getElementById(id); if (!el) return; var url = prompt('輸入網址', 'https://'); if (!url || url === 'https://') return; var s = el.selectionStart, e = el.selectionEnd, sel = el.value.slice(s, e) || '連結文字'; el.value = el.value.slice(0, s) + '[' + sel + '](' + url + ')' + el.value.slice(e); el.focus(); }
+  function descRender(s) { if (!s) return ''; var r = '', i = 0, buf = ''; while (i < s.length) { if (s[i] === '*' && s[i+1] === '*') { var e1 = s.indexOf('**', i+2); if (e1 > i+2) { r += esc(buf) + '<strong>' + esc(s.slice(i+2, e1)) + '</strong>'; buf = ''; i = e1+2; continue; } } if (s[i] === '_') { var e4 = s.indexOf('_', i+1); if (e4 > i+1) { r += esc(buf) + '<em>' + esc(s.slice(i+1, e4)) + '</em>'; buf = ''; i = e4+1; continue; } } if (s[i] === '{' && s[i+1] === '#') { var ci = s.indexOf(':', i+2); if (ci > i+2) { var e3 = s.indexOf('}', ci+1); if (e3 > ci) { r += esc(buf) + '<span style="color:#' + s.slice(i+2,ci) + '">' + esc(s.slice(ci+1, e3)) + '</span>'; buf = ''; i = e3+1; continue; } } } if (s[i] === '{' && s[i+1] === 'r' && s[i+2] === ':') { var e2 = s.indexOf('}', i+3); if (e2 > i+3) { r += esc(buf) + '<span style="color:#E3181F">' + esc(s.slice(i+3, e2)) + '</span>'; buf = ''; i = e2+1; continue; } } if (s[i] === '[') { var tb = s.indexOf(']', i+1); if (tb > i && s[tb+1] === '(') { var ub = s.indexOf(')', tb+2); if (ub > tb+2) { var lt = s.slice(i+1,tb), sf = safeUrl(s.slice(tb+2,ub)); r += esc(buf) + (sf ? '<a href="' + sf + '" target="_blank" rel="noopener">' + esc(lt) + '</a>' : esc(lt)); buf = ''; i = ub+1; continue; } } } buf += s[i]; i++; } return r + esc(buf); }
+  var fmtWrap = window.fmtWrap = function(id, pre, suf) { var el = document.getElementById(id); if (!el) return; var s = el.selectionStart, e = el.selectionEnd, sel = el.value.slice(s, e) || '文字'; el.value = el.value.slice(0, s) + pre + sel + suf + el.value.slice(e); el.selectionStart = s + pre.length; el.selectionEnd = s + pre.length + sel.length; el.focus(); };
+  var fmtLink = window.fmtLink = function(id) { var el = document.getElementById(id); if (!el) return; var url = prompt('輸入網址', 'https://'); if (!url || url === 'https://') return; var s = el.selectionStart, e = el.selectionEnd, sel = el.value.slice(s, e) || '連結文字'; el.value = el.value.slice(0, s) + '[' + sel + '](' + url + ')' + el.value.slice(e); el.focus(); };
+  var fmtColor = window.fmtColor = function(id) { var el = document.getElementById(id); if (!el) return; var sS = el.selectionStart, sE = el.selectionEnd; var inp = document.createElement('input'); inp.type = 'color'; inp.value = '#E3181F'; inp.style.cssText = 'position:fixed;top:-99px;left:-99px;opacity:0;width:1px;height:1px;'; document.body.appendChild(inp); inp.addEventListener('change', function() { var hex = inp.value.replace('#',''); var sel = el.value.slice(sS, sE) || '文字'; el.value = el.value.slice(0, sS) + '{#' + hex + ':' + sel + '}' + el.value.slice(sE); el.selectionStart = sS + 3 + hex.length; el.selectionEnd = sS + 3 + hex.length + sel.length; el.focus(); try { document.body.removeChild(inp); } catch(e){} }); inp.addEventListener('blur', function(){ setTimeout(function(){ try { document.body.removeChild(inp); } catch(e){} }, 300); }); inp.click(); };
   function allAcc() {
     // BASE 優先，DB.accounts 中 email 與 BASE 重複的直接略過（避免產生重複帳號）
     var baseEmails = {};
@@ -516,6 +615,18 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     if (mentionTo && mentionTo !== S.me && room.members.indexOf(mentionTo) >= 0) { m.mentions = [mentionTo]; DB.mentions.push({ id: uid(), to: mentionTo, from: S.me, roomId: room.id, room: room.name, text: text.slice(0, 80), time: stamp(), read: false }); }
     room.msgs.push(m);
   }
+  function notifySync(room, text, mentionTo) {
+    notify(room, text, mentionTo);
+    if (room && typeof room.id === 'number') apiCall('POST', '/chat/rooms/' + room.id + '/messages', { text: text }, function(){});
+  }
+  function notifyAllSync(room, text) {
+    if (!room) return;
+    var others = (room.members || []).filter(function(n) { return n !== S.me; });
+    var m = { id: uid(), who: S.me, text: text, t: Date.now(), mentions: others };
+    room.msgs.push(m);
+    others.forEach(function(n) { DB.mentions.push({ id: uid(), to: n, from: S.me, roomId: room.id, room: room.name, text: text.slice(0, 80), time: stamp(), read: false }); });
+    if (typeof room.id === 'number') apiCall('POST', '/chat/rooms/' + room.id + '/messages', { text: text }, function(){});
+  }
   function seg(name, items, cur) { return '<div class="seg" role="group">' + items.map(function (x) { return '<button data-act="set" data-k="' + name + '" data-v="' + esc(x[0]) + '" aria-pressed="' + (cur === x[0]) + '">' + x[1] + (x[2] != null ? ' <span class="cnt">' + x[2] + '</span>' : '') + '</button>'; }).join('') + '</div>'; }
   function opt(list, cur) { return list.map(function (o) { return '<option' + (o === cur ? ' selected' : '') + '>' + esc(o) + '</option>'; }).join(''); }
   function monthBar(k) { var m = S.f[k] || dkey().slice(0, 7); var d = dOf(m + '-01'); return '<div class="row"><button class="btn sm ghost" data-act="mon" data-k="' + k + '" data-v="-1" aria-label="上個月">‹</button><b class="grow" style="text-align:center;font-family:var(--num);font-size:17px">' + d.getFullYear() + ' 年 ' + (d.getMonth() + 1) + ' 月</b><button class="btn sm ghost" data-act="mon" data-k="' + k + '" data-v="1" aria-label="下個月">›</button><button class="btn sm alt" data-act="monNow" data-k="' + k + '">本月</button></div>'; }
@@ -524,7 +635,8 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   // =========================================================
   // 畫面
   // =========================================================
-  function render() {
+  var _rq = 0;
+  function _draw() {
     if (!S.me) { $app.innerHTML = loginView(); return; }
     var title = '', body = '', back = false;
     if (POPUP && POPUP_ROOM && S.view !== 'room') { S.tab = 'chat'; S.view = 'room'; S.roomId = POPUP_ROOM; }
@@ -585,6 +697,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     else window.scrollTo(0, S._top ? 0 : y);
     S._top = false; S._scrollEnd = true;
   }
+  function render() { cancelAnimationFrame(_rq); _rq = requestAnimationFrame(function() { _rq = 0; _draw(); }); }
   function remBanner() {
     if (isMgr() || S.view === 'room' || S.remHide > Date.now()) return '';
     var rec = myPunch(); var now = new Date(); var nm = now.getHours() * 60 + now.getMinutes();
@@ -655,6 +768,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       h += '<div class="sub"><div class="grid2"><label class="field">類別<select id="apType">' + opt(['製圖審核', '文案送審', '請款', '其他'], f.type) + '</select></label><div class="field">送簽人<div class="ro">' + esc(me) + '</div></div></div>' +
         '<label class="field">專案 *<input id="apProject" list="apProjs" value="' + esc(f.project) + '" placeholder="選擇或輸入專案"></label><datalist id="apProjs">' + Array.from(new Set(projs)).map(function (p) { return '<option value="' + esc(p) + '">'; }).join('') + '</datalist>' +
         '<label class="field">簽核內容 *<input id="apTitle" value="' + esc(f.title) + '" placeholder="' + (f.type === '請款' ? '例：11 月拍攝交通費 NT$ 1,280' : '例：雙 12 廣告素材 6 張') + '"></label>' +
+        '<div class="grid2"><label class="field">優先度<select id="apPriority">' + opt(['高', '中', '低'], f.priority || '中') + '</select></label><label class="field">截止日（選填）<input id="apDeadline" type="date" value="' + esc(f.deadline || '') + '"></label></div>' +
         (f.type === '請款' ? '<label class="upl">上傳單據／發票照片 *<span class="small muted">可一次選多張</span><input type="file" accept="image/*" multiple id="apImgs" class="sr"></label><div class="thumbs">' + (f.images || []).map(function (src, i) { return '<span><img src="' + src + '" alt="單據"><button data-act="apImgDel" data-v="' + i + '" aria-label="移除">×</button></span>'; }).join('') + '</div>' : '') +
         '<div class="row"><button class="btn ghost" data-act="apForm" data-v="">取消</button><button class="btn orange grow" data-act="apSubmit">送出簽核</button></div></div>';
     }
@@ -672,6 +786,9 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     var active = a.remindedTs && Date.now() - a.remindedTs < 864e5;
     var h = '<div class="item ap ' + st + '"><div class="row"><span class="pill" style="background:' + c[0] + ';color:' + c[1] + '">' + esc(a.type) + '</span><b class="grow">' + esc(a.title) + '</b></div>' +
       '<span class="small muted">送簽人 ' + esc(a.from) + ' · ' + esc(a.date) + ' 送出' + (a.images && a.images.length ? ' · 附 ' + a.images.length + ' 張單據' : '') + '</span>';
+    var PRIC = { '高': ['#FDECEA', '#C0392B'], '中': ['#FFF8E1', '#E67E22'], '低': ['#E8F5E9', '#27AE60'] };
+    var pc = PRIC[a.priority] || PRIC['中'];
+    h += '<div class="row" style="gap:4px;flex-wrap:wrap"><span class="pill" style="background:' + pc[0] + ';color:' + pc[1] + ';font-size:11px">' + esc(a.priority || '中') + '優先</span>' + (a.deadline ? '<span class="small muted">截止 ' + esc(md(a.deadline)) + '</span>' : '') + '</div>';
     if (mgr && st === 'pending' && active) h += '<span class="pill p-wait">' + esc(a.from) + ' 提醒你簽核 · ' + esc(a.remindedAt) + '</span>';
     if (a.images && a.images.length) h += '<div class="thumbs">' + a.images.map(function (src) { return '<span><img src="' + src + '" alt="單據" data-act="zoom" data-v="' + src + '"></span>'; }).join('') + '</div>';
     if (st === 'pending' && a.note) h += '<span class="small" style="color:var(--blue)">重新送簽・修改說明：' + esc(a.note) + '</span>';
@@ -700,6 +817,13 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
         var ed = (S.f.edits || {})[a.id] || {};
         h += '<div class="sub"><b class="small">修改後重新申請</b><label class="field">簽核內容 *<input id="re_t_' + a.id + '" value="' + esc(ed.title != null ? ed.title : a.title) + '"></label><label class="field">修改說明<textarea id="re_n_' + a.id + '" placeholder="例：已和客戶確認門檻為滿 1,200 折 120">' + esc(ed.note || '') + '</textarea></label><div class="row"><button class="btn sm ghost" data-act="apDrop" data-v="' + a.id + '">不再申請</button><button class="btn sm orange grow" data-act="apResubmit" data-v="' + a.id + '">重新申請</button></div></div>';
       }
+    }
+    // 評論串（文案送審或任何類型）
+    var cmts = a.comments || [];
+    if (typeof a.id === 'number') {
+      h += '<div class="sub" style="background:#F9F9F7;margin-top:4px"><div class="small muted" style="margin-bottom:4px">評論 (' + cmts.length + ')</div>';
+      if (cmts.length) h += cmts.map(function(c) { return '<div class="small" style="margin-bottom:4px"><b>' + esc(c.by) + '</b> <span class="muted">' + esc(c.at) + '</span><div style="white-space:pre-wrap">' + esc(c.text) + '</div></div>'; }).join('');
+      h += '<div class="row"><input class="inp grow" id="cmt_' + a.id + '" placeholder="加入評論..."><button class="btn sm" data-act="apCmtAdd" data-v="' + a.id + '">傳送</button></div></div>';
     }
     return h + '</div>';
   }
@@ -765,7 +889,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   }
   function entryEditor(k) {
     var rows = DB.logs.filter(function (l) { return l.who === S.me && l.date === k; });
-    if (!rows.length) { rows = [{ id: uid(), who: S.me, date: k, project: '', task: '', progress: '進行中', note: '', ts: Date.now() }]; DB.logs.push(rows[0]); }
+    if (!rows.length) { rows = [{ id: uid(), who: S.me, date: k, project: '', task: '', progress: '進行中', note: '', ts: Date.now() }]; DB.logs.push(rows[0]); save(); }
     var groups = DB.rooms.filter(function (r) { return !r.company && r.members.indexOf(S.me) >= 0; }).map(function (r) { return r.name; }).concat(DB.quick[S.me] || []);
     return '<datalist id="wlProj">' + Array.from(new Set(groups)).map(function (g) { return '<option value="' + esc(g) + '">'; }).join('') + '</datalist>' + rows.map(function (r, i) {
       return '<div class="entry"><div class="row"><span class="num">' + (i + 1) + '</span><input class="inp grow" list="wlProj" data-log="' + r.id + '" data-field="project" value="' + esc(r.project) + '" placeholder="專案 *（選群組或輸入）"><button class="btn sm ghost" data-act="logCopy" data-v="' + r.id + '">複製</button><button class="btn sm ghost" data-act="logDel" data-v="' + r.id + '" aria-label="刪除" style="color:var(--bad)">' + (S.conf === 'lg' + r.id ? '確定？' : '刪除') + '</button></div>' +
@@ -806,7 +930,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     // 美編排程
     var fd = S.f.drawDay || '';
     var weekOff = +(S.f.drawWeekOff) || 0;
-    var days = []; var st = addDays(today, -((dOf(today).getDay() + 6) % 7) + weekOff * 7); for (var i = 0; i < 7; i++) { var k = addDays(st, i); var wd = dOf(k).getDay(); if (wd && wd !== 6) days.push(k); }
+    var days = []; var st = addDays(today, -((dOf(today).getDay() + 6) % 7) + weekOff * 7); for (var i = 0; i < 7; i++) { days.push(addDays(st, i)); }
     var ldot = function(c) { return '<i style="display:inline-block;width:13px;height:13px;border-radius:3px;background:' + c + ';vertical-align:middle;margin-right:3px"></i>'; };
     h += '<div class="card">' +
       '<div class="row" style="align-items:center">' +
@@ -832,12 +956,11 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     var f = S.f.dw; var editing = !!f.id;
     var rooms = DB.rooms.map(function (r) { return r.name; });
     return '<div class="card"><h2>' + (editing ? '編輯製圖申請' : '申請製圖') + '</h2>' +
-      (editing ? '' : '<label class="field">申請人 *<select id="dwApplicant">' + opt(['孟宏 Jason', 'Sara', '宛汝'], f.applicant) + '</select></label>') +
-      '<label class="field">專案名稱 *<input id="dwProject" list="dwRooms" value="' + esc(f.project) + '" placeholder="輸入或從群組選擇"></label><datalist id="dwRooms">' + DB.rooms.filter(function (r) { return !r.company; }).map(function (r) { return '<option value="' + esc(r.name) + '">'; }).join('') + '</datalist>' +
-      '<div class="grid2"><label class="field">張數<input id="dwQty" type="number" min="1" value="' + esc(f.qty || '') + '" placeholder="無法計算可空著"></label><label class="field">期望完成日 *<input id="dwDue" type="date" value="' + esc(f.due) + '"></label></div>' +
-      '<div class="grid2"><label class="field">幾點前完成<select id="dwBy">' + opt(['10:00', '12:00', '15:00', '17:00', '18:00', '不限'], f.by || '不限') + '</select></label><label class="field">指定製圖者 *<select id="dwMaker">' + opt(MAKERS, f.maker || '麗潔') + '</select></label></div>' +
+      (editing ? '' : '<div class="field">申請人<div class="ro">' + esc(f.applicant) + '</div></div>') +
+      '<label class="field">專案名稱 *<input id="dwProject" list="dwRooms" value="' + esc(f.project) + '" placeholder="輸入或從群組選擇"></label><datalist id="dwRooms">' + Array.from(new Set(DB.rooms.filter(function (r) { return !r.company; }).map(function (r) { return r.name; }).concat((mdb().projects || []).filter(function (p) { return p.status !== '結案'; }).map(function (p) { return p.name; })))).map(function (n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist>' +
+      '<div class="grid3"><label class="field">張數<input id="dwQty" type="number" min="1" value="' + esc(f.qty || '') + '" placeholder="可空著"></label><div class="field">完成日 *<input id="dwDue" type="date" value="' + esc(f.due) + '"><select id="dwBy" style="margin-top:4px">' + opt(['10:00', '12:00', '15:00', '17:00', '18:00', '不限'], f.by || '不限') + '</select></div><label class="field">指定製圖者 *<select id="dwMaker">' + MAKERS.map(function(mk){ var warn = leaveOn(mk, f.due, true) ? '（當天休假）' : ''; return '<option value="' + esc(mk) + '"' + (mk === (f.maker || '麗潔') ? ' selected' : '') + '>' + esc(mk + warn) + '</option>'; }).join('') + '</select></label></div>' +
       (editing ? '' : '<label class="field">通知到專案討論<select id="dwRoom">' + opt(rooms, f.room || (roomFor(f.project) || {}).name) + '</select></label>') +
-      '<label class="field">製圖說明 *<div class="row" style="gap:4px;margin-bottom:2px"><button type="button" class="btn sm ghost" onclick="fmtWrap(\'dwDesc\',\'**\',\'**\')"><b>B 粗體</b></button><button type="button" class="btn sm ghost" onclick="fmtWrap(\'dwDesc\',\'{r:\',\'}\')" style="color:#E3181F">● 紅字</button><button type="button" class="btn sm ghost" onclick="fmtLink(\'dwDesc\')">&#128279; 超連結</button></div><textarea id="dwDesc" rows="4" placeholder="尺寸、用途、文案重點">' + esc(f.desc) + '</textarea></label>' +
+      '<label class="field">製圖說明 *<textarea id="dwDesc" rows="4" placeholder="尺寸、用途、文案重點">' + esc(f.desc) + '</textarea></label>' +
       '<label class="field">備註<input id="dwNote" value="' + esc(f.note) + '" placeholder="選填，例如素材放在雲端哪個資料夾"></label>' +
       '<div class="row"><button class="btn ghost" data-act="set" data-k="dw" data-v="">取消</button><button class="btn orange grow" data-act="drawSave">' + (editing ? '儲存修改' : '送出製圖申請') + '</button></div></div>';
   }
@@ -894,7 +1017,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     out = out.replace(/(https?:\/\/[^\s<\u0001]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
     return out.replace(/\u0001@([^\u0002]+)\u0002/g, function (_, n) { return '<span class="at' + (n === 'All' || n === S.me ? ' mine' : '') + '">@' + n + '</span>'; });
   }
-  function readRoom(r) { r.reads = r.reads || {}; var n = realMsgs(r).length; if (r.reads[S.me] !== n) { r.reads[S.me] = n; DB.mentions.forEach(function (x) { if (x.to === S.me && x.roomId === r.id) x.read = true; }); save(); } }
+  function readRoom(r) { r.reads = r.reads || {}; var n = realMsgs(r).length; if (r.reads[S.me] !== n) { r.reads[S.me] = n; DB.mentions.forEach(function (x) { if (x.to === S.me && x.roomId === r.id) x.read = true; }); save(); if (typeof r.id === 'number') apiCall('POST', '/chat/rooms/' + r.id + '/read', null, function(){}); } }
   function roomView(r) {
     var tab = S.roomTab || 'chat';
     var topRow = '<div class="row">' + (safeUrl(r.driveUrl) ? '<a class="pill p-info" href="' + esc(safeUrl(r.driveUrl)) + '" target="_blank" rel="noopener">雲端</a>' : '<button class="pill p-info" data-act="roomTab" data-v="drive">＋雲端</button>') + '<span class="small muted grow">' + r.members.length + ' 位成員</span><button class="star" data-act="rmFav" data-v="' + r.id + '" aria-label="加入最愛">' + (isFav(r) ? '★' : '☆') + '</button>' + (POPUP ? '' : '<button class="ibtn" data-act="roomPopout" title="彈出獨立視窗" aria-label="彈出獨立視窗" style="color:var(--muted)"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="8" height="8" rx="1.5"/><path d="M6 1h7v7M8 6L13 1"/></svg></button>') + '</div>';
@@ -944,8 +1067,8 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     }
     if (tab === 'accounts') {
       var af = S.f.ac || { name: '', url: '', user: '', pw: '', note: '' };
-      h += '<p class="warnbox small">只有群組成員看得到。試用版的資料存在這支手機；正式上線時密碼會加密保存。</p><div class="card"><h2>' + (S.f.acId ? '編輯帳密' : '新增後台帳密') + '</h2><label class="field">名稱 *<input id="acName" value="' + esc(af.name) + '"></label><label class="field">網址<input id="acUrl" value="' + esc(af.url) + '"></label><div class="grid2"><label class="field">帳號<input id="acUser" value="' + esc(af.user) + '" autocomplete="off"></label><label class="field">密碼<input id="acPw" value="' + esc(af.pw) + '" autocomplete="off"></label></div><label class="field">備註<input id="acNote" value="' + esc(af.note) + '"></label><div class="row">' + (S.f.acId ? '<button class="btn ghost" data-act="acCancel">取消</button>' : '') + '<button class="btn orange grow" data-act="acSave">' + (S.f.acId ? '儲存' : '新增') + '</button></div></div>';
-      return h + '<div class="list">' + ((r.accounts || []).map(function (a) { var show = S.open['pw' + a.id]; return '<div class="item"><div class="row"><b class="grow">' + esc(a.name) + '</b><button class="btn sm ghost" data-act="acEdit" data-v="' + a.id + '">編輯</button><button class="btn sm ghost" data-act="acDel" data-v="' + a.id + '" style="color:var(--bad)">' + (S.conf === 'ac' + a.id ? '確定？' : '刪除') + '</button></div>' + (safeUrl(a.url) ? '<a href="' + esc(safeUrl(a.url)) + '" target="_blank" rel="noopener" class="small">' + esc(a.url) + '</a>' : '') + '<div class="row"><span class="small muted" style="width:36px">帳號</span><span class="grow mono">' + esc(a.user || '—') + '</span><button class="btn sm ghost" data-act="copy" data-v="' + esc(a.user) + '">複製</button></div><div class="row"><span class="small muted" style="width:36px">密碼</span><span class="grow mono">' + (a.pw ? (show ? esc(a.pw) : '••••••••') : '—') + '</span><button class="btn sm ghost" data-act="toggleOpen" data-v="pw' + a.id + '">' + (show ? '隱藏' : '顯示') + '</button><button class="btn sm ghost" data-act="copy" data-v="' + esc(a.pw) + '">複製</button></div>' + (a.note ? '<span class="small muted">備註：' + esc(a.note) + '</span>' : '') + '<span class="tiny muted">由 ' + esc(a.by) + ' 新增 · ' + esc(a.at || '') + '</span></div>'; }).join('') || '<div class="empty">這個群組還沒有存帳密</div>') + '</div>' + suf;
+      var acVisList = af.visibleTo || []; h += '<p class="warnbox small">只有群組成員看得到。試用版的資料存在這支手機；正式上線時密碼會加密保存。</p><div class="card"><h2>' + (S.f.acId ? '編輯帳密' : '新增後台帳密') + '</h2><label class="field">名稱 *<input id="acName" value="' + esc(af.name) + '"></label><label class="field">網址<input id="acUrl" value="' + esc(af.url) + '"></label><div class="grid2"><label class="field">帳號<input id="acUser" value="' + esc(af.user) + '" autocomplete="off"></label><label class="field">密碼<input id="acPw" value="' + esc(af.pw) + '" autocomplete="off"></label></div><label class="field">備註<input id="acNote" value="' + esc(af.note) + '"></label><div class="field">指定可看到<div class="small muted" style="margin-bottom:4px">不勾 = 群組成員全部看得到；勾選後只有被勾的人和你自己看得到</div><div class="row wrap" style="gap:8px">' + r.members.map(function(n){ return '<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" data-acvis="' + esc(n) + '"' + (acVisList.indexOf(n) >= 0 ? ' checked' : '') + '> ' + esc(n) + '</label>'; }).join('') + '</div></div><div class="row">' + (S.f.acId ? '<button class="btn ghost" data-act="acCancel">取消</button>' : '') + '<button class="btn orange grow" data-act="acSave">' + (S.f.acId ? '儲存' : '新增') + '</button></div></div>';
+      var visibleAcs = (r.accounts || []).filter(function(a){ var vt = a.visibleTo || []; return vt.length === 0 || a.by === S.me || vt.indexOf(S.me) >= 0; }); return h + '<div class="list">' + (visibleAcs.map(function (a) { var show = S.open['pw' + a.id]; var vt = a.visibleTo || []; return '<div class="item"><div class="row"><b class="grow">' + esc(a.name) + '</b>' + (vt.length > 0 ? '<span class="pill p-wait" style="font-size:10px">🔒 ' + esc(vt.join('、')) + '</span>' : '') + '<button class="btn sm ghost" data-act="acEdit" data-v="' + a.id + '">編輯</button><button class="btn sm ghost" data-act="acDel" data-v="' + a.id + '" style="color:var(--bad)">' + (S.conf === 'ac' + a.id ? '確定？' : '刪除') + '</button></div>' + (safeUrl(a.url) ? '<a href="' + esc(safeUrl(a.url)) + '" target="_blank" rel="noopener" class="small">' + esc(a.url) + '</a>' : '') + '<div class="row"><span class="small muted" style="width:36px">帳號</span><span class="grow mono">' + esc(a.user || '—') + '</span><button class="btn sm ghost" data-act="copy" data-v="' + esc(a.user) + '">複製</button></div><div class="row"><span class="small muted" style="width:36px">密碼</span><span class="grow mono">' + (a.pw ? (show ? esc(a.pw) : '••••••••') : '—') + '</span><button class="btn sm ghost" data-act="toggleOpen" data-v="pw' + a.id + '">' + (show ? '隱藏' : '顯示') + '</button><button class="btn sm ghost" data-act="copy" data-v="' + esc(a.pw) + '">複製</button></div>' + (a.note ? '<span class="small muted">備註：' + esc(a.note) + '</span>' : '') + '<span class="tiny muted">由 ' + esc(a.by) + ' 新增 · ' + esc(a.at || '') + '</span></div>'; }).join('') || '<div class="empty">這個群組還沒有存帳密</div>') + '</div>' + suf;
     }
     if (tab === 'sites') {
       var sf = S.f.site || { title: '', url: '' };
@@ -968,28 +1091,30 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   var TJ = '等Jason哥確認', TC = '等客戶確認';
   function mdb() { return DB.mtg; }
   function mtgList() { return mdb().meetings.slice().sort(function (a, b) { return a.date.localeCompare(b.date); }); }
-  function curMtg() { var ms = mtgList(); return ms.filter(function (m) { return m.id === S.f.mtgId; })[0] || ms[ms.length - 1]; }
-  function mProj(id) { return mdb().projects.filter(function (p) { return p.id === id; })[0]; }
+  function curMtg() { var ms = mtgList(); return ms.filter(function (m) { return m.id == S.f.mtgId; })[0] || ms[ms.length - 1]; }
+  function mProj(id) { return mdb().projects.filter(function (p) { return p.id == id; })[0]; }
   function mtgView() {
-    var db = mdb(), ms = mtgList(), mtg = curMtg(), idx = ms.indexOf(mtg), notes = db.notes[mtg.id] || {};
+    var db = mdb(), ms = mtgList(), mtg = curMtg(), idx = ms.indexOf(mtg), notes = db.notes[(mtg || {}).id] || {};
+    if (!mtg) {
+      if (!S.f.mtgNewForm) return '<div style="padding:12px"><button class="btn orange" data-act="mtgNew" style="display:block;width:100%;box-sizing:border-box">＋ 新增本週週會</button></div>';
+      var nf = S.f.mtgNewForm; var nc = ['孟宏 Jason', '宛汝', '麗潔', '佳勲'];
+      return '<div style="padding:12px"><div class="card"><h2>設定週會資訊</h2><div class="grid2"><label class="field">日期 *<input type="date" id="mtgNewDate" class="inp" value="' + esc(nf.date) + '"></label><label class="field">時間<input type="time" id="mtgNewTime" class="inp" value="' + esc(nf.time||'09:30') + '"></label></div><div class="grid2"><label class="field">地點<input id="mtgNewPlace" class="inp" value="' + esc(nf.place||'辦公室') + '" placeholder="辦公室"></label><div class="field">出席人員<div class="row wrap" style="margin-top:4px">' + nc.map(function(n){ var on=(nf.attendees||[]).indexOf(n)>=0; return '<button class="btn sm '+(on?'':'ghost')+'" data-act="mtgNewAtt" data-v="'+esc(n)+'">'+esc(n)+'</button>'; }).join('') + '</div></div></div><div class="row" style="gap:6px;margin-top:8px"><button class="btn ghost grow" data-act="set" data-k="mtgNewForm" data-v="">取消</button><button class="btn orange grow" data-act="mtgNewConfirm">確認新增</button></div></div></div>';
+    }
     var active = db.projects.filter(function (p) { return p.status === '進行中'; }), paused = db.projects.filter(function (p) { return p.status === '暫緩'; }), closed = db.projects.filter(function (p) { return p.status === '結案'; });
-    var openT = function (pid) { return db.todos.filter(function (x) { return x.pid === pid && !x.done; }); };
+    var openT = function (pid) { return db.todos.filter(function (x) { return x.pid == pid && !x.done; }); };
     var live = function (x) { var p = mProj(x.pid); return p && p.status !== '結案'; };
     var jT = db.todos.filter(function (x) { return !x.done && x.who === TJ && live(x); }), cT = db.todos.filter(function (x) { return !x.done && x.who === TC && live(x); });
     var filled = active.filter(function (p) { return (notes[p.id] || '').trim(); }).length;
-    var h = '<div class="row"><button class="btn sm ghost" data-act="mtgNav" data-v="-1" aria-label="上一次">‹</button><select class="inp grow" id="mtgSel">' + ms.slice().reverse().map(function (m) { return '<option value="' + m.id + '"' + (m.id === mtg.id ? ' selected' : '') + '>' + mdw(m.date) + ' 週會' + (m.held === false ? '（沒有開）' : (m.held === true ? '（有開）' : '')) + '</option>'; }).join('') + '</select><button class="btn sm ghost" data-act="mtgNav" data-v="1" aria-label="下一次">›</button></div>' +
-      '<button class="btn orange" data-act="mtgNew">＋ 新增本週週會</button>';
-    // 有沒有開
-    var crEd = S.f.cr != null, hasR = !!(mtg.cancelReason || '').trim();
-    h += '<div class="card" style="background:' + (mtg.held === false ? '#FDECEA' : (mtg.held === true ? '#E3F5EF' : '#fff')) + '"><h2>這週有沒有開會</h2><div class="row"><button class="btn grow ' + (mtg.held === true ? '' : 'ghost') + '" data-act="mtgHeld" data-v="1" style="' + (mtg.held === true ? 'background:var(--ok)' : 'color:var(--ok)') + '">有開會</button><button class="btn grow ' + (mtg.held === false ? 'red' : 'ghost') + '" data-act="mtgHeld" data-v="0" style="' + (mtg.held === false ? '' : 'color:var(--bad)') + '">沒有開（取消）</button></div>';
-    if (mtg.held === false) {
-      if (crEd || !hasR) h += '<input class="inp" id="crIn" value="' + esc(crEd ? S.f.cr : (mtg.cancelReason || '')) + '" placeholder="取消原因（選填），例：Jason 哥外出開會"><div class="row"><button class="btn ghost grow" data-act="crCancel">取消</button><button class="btn grow" data-act="crSave">儲存</button></div>';
-      else h += '<div class="row"><span class="grow" style="color:#9B1C12;font-weight:700">取消原因：' + esc(mtg.cancelReason) + '</span><button class="btn sm ghost" data-act="crEdit">編輯</button></div>';
-    }
-    h += '</div>';
-    // 會議資訊
-    h += '<div class="card"><h2>會議資訊</h2><div class="grid2"><label class="field">日期<input type="date" data-mtgf="date" value="' + esc(mtg.date) + '"></label><label class="field">時間<input type="time" data-mtgf="time" value="' + esc(mtg.time) + '"></label></div><div class="grid2"><label class="field">地點<input data-mtgf="place" value="' + esc(mtg.place) + '"></label><label class="field">議題<input data-mtgf="topic" value="' + esc(mtg.topic) + '"></label></div>' +
-      '<div class="field">出席人員（' + (mtg.attendees || []).length + ' 人）</div><div class="row wrap">' + ['孟宏 Jason', '宛汝', '麗潔', '佳勲'].map(function (n) { var on = (mtg.attendees || []).indexOf(n) >= 0; return '<button class="btn sm ' + (on ? '' : 'ghost') + '" data-act="mtgAtt" data-v="' + esc(n) + '">' + esc(n) + '</button>'; }).join('') + '</div></div>';
+    // 1. 新增本週週會 在最上面
+    var h = S.f.mtgNewForm ? '' : '<button class="btn orange" data-act="mtgNew" style="display:block;width:100%;box-sizing:border-box;margin-bottom:4px">＋ 新增本週週會</button>';
+    // 新增週會表單（如展開）
+    if (S.f.mtgNewForm) { var nf2 = S.f.mtgNewForm; var nc2 = ['孟宏 Jason', '宛汝', '麗潔', '佳勲']; h += '<div class="card"><h2>設定新週會</h2><div class="grid2"><label class="field">日期 *<input type="date" id="mtgNewDate" class="inp" value="' + esc(nf2.date) + '"></label><label class="field">時間<input type="time" id="mtgNewTime" class="inp" value="' + esc(nf2.time||'09:30') + '"></label></div><div class="grid2"><label class="field">地點<input id="mtgNewPlace" class="inp" value="' + esc(nf2.place||'辦公室') + '" placeholder="辦公室"></label><div class="field">出席人員<div class="row wrap" style="margin-top:4px">' + nc2.map(function(n){ var on=(nf2.attendees||[]).indexOf(n)>=0; return '<button class="btn sm '+(on?'':'ghost')+'" data-act="mtgNewAtt" data-v="'+esc(n)+'">'+esc(n)+'</button>'; }).join('') + '</div></div></div><div class="row" style="gap:6px;margin-top:8px"><button class="btn ghost grow" data-act="set" data-k="mtgNewForm" data-v="">取消新增</button><button class="btn orange grow" data-act="mtgNewConfirm">確認新增</button></div></div>'; }
+    // 2. 過去會議記錄 白色卡片：標題 + 日期選擇 + 修改會議時間（同一排）
+    h += '<div class="card"><h2>過去會議記錄</h2><div class="row"><button class="btn sm ghost" data-act="mtgNav" data-v="-1" aria-label="上一次">‹</button><select class="inp grow" id="mtgSel">' + ms.slice().reverse().map(function (m) { return '<option value="' + m.id + '"' + (m.id == mtg.id ? ' selected' : '') + '>' + mdw(m.date) + ' 週會</option>'; }).join('') + '</select><button class="btn sm ghost" data-act="set" data-k="mtgEdit" data-v="' + (S.f.mtgEdit ? '' : '1') + '">修改會議時間</button><button class="btn sm ghost" data-act="mtgNav" data-v="1" aria-label="下一次">›</button></div>' +
+      (S.f.mtgEdit ? '<div class="row" style="gap:6px;flex-wrap:wrap;margin-top:6px"><input type="date" id="mtgDateInp" class="inp" style="flex:1;min-width:130px" value="' + esc(mtg.date || '') + '"><input type="time" id="mtgTimeInp" class="inp" style="flex:1;min-width:100px" value="' + esc(mtg.time || '') + '"><button class="btn sm" data-act="mtgTimeSave">儲存</button><button class="btn sm ghost" data-act="set" data-k="mtgEdit" data-v="">取消</button></div>' : '') +
+      '</div>';
+    // 3. 會議資訊
+    h += '<div class="card"><h2>會議資訊</h2><div class="grid2"><label class="field">日期<input type="date" data-mtgf="date" value="' + esc(mtg.date) + '"></label><label class="field">時間<input type="time" data-mtgf="time" value="' + esc(mtg.time) + '"></label></div><div class="grid2"><label class="field">地點<input data-mtgf="place" value="' + esc(mtg.place) + '"></label><label class="field">議題<input data-mtgf="topic" value="' + esc(mtg.topic) + '"></label></div><div class="field">出席人員（' + (mtg.attendees || []).length + ' 人）</div><div class="row wrap">' + ['孟宏 Jason', '宛汝', '麗潔', '佳勲'].map(function (n) { var on = (mtg.attendees || []).indexOf(n) >= 0; return '<button class="btn sm ' + (on ? '' : 'ghost') + '" data-act="mtgAtt" data-v="' + esc(n) + '">' + esc(n) + '</button>'; }).join('') + '</div></div>';
     // 統計篩選
     var f = S.f.mtgF || 'active';
     h += '<div class="stat"><div><b>' + active.length + '</b><span>進行中專案</span></div><div><b style="color:' + (active.length - filled ? 'var(--bad)' : 'var(--ok)') + '">' + (active.length - filled) + '</b><span>本週未填</span></div><div><b style="color:#B84A12">' + jT.length + '</b><span>' + TJ + '</span></div></div>';
@@ -1018,14 +1143,15 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     h += '<div class="row"><span class="small" style="font-weight:700;color:var(--accent-ink)">本週討論（' + md(mtg.date) + '）</span><button class="btn sm ghost" data-act="mSame" data-v="' + p.id + '" style="margin-left:auto">同上週</button><button class="btn sm ghost" data-act="mNone" data-v="' + p.id + '">無進度</button></div><textarea class="inp" data-mnote="' + p.id + '" rows="3" placeholder="這週的進度、決議、下一步（自動儲存）">' + esc(nt) + '</textarea>';
     var tds = db.todos.filter(function (x) { return x.pid === p.id && (!x.done || x.doneIn === mtg.id); });
     h += '<div class="small muted" style="font-weight:700">待辦／追蹤事項（完成前每週自動帶著）</div>' + tds.map(function (x) {
-      if (S.f.tdEd && S.f.tdEd.id === x.id) return '<div class="sub"><select class="inp" id="tdEdWho">' + mOpt([[TJ, TJ], [TC, TC]], S.f.tdEd.who) + '</select><input class="inp" id="tdEdText" value="' + esc(S.f.tdEd.text) + '"><div class="row"><button class="btn sm ghost grow" data-act="set" data-k="tdEd" data-v="">取消</button><button class="btn sm grow" data-act="tdSave" data-v="' + x.id + '">儲存</button></div></div>';
+      var tdOpts = [[TC, TC], [TJ, TJ]].concat(ORDER.filter(function(n){ return n !== 'Sara'; }).map(function(n){ return [n, n]; }));
+    if (S.f.tdEd && S.f.tdEd.id === x.id) return '<div class="sub"><select class="inp" id="tdEdWho">' + mOpt(tdOpts, S.f.tdEd.who) + '</select><input class="inp" id="tdEdText" value="' + esc(S.f.tdEd.text) + '"><div class="row"><button class="btn sm ghost grow" data-act="set" data-k="tdEd" data-v="">取消</button><button class="btn sm grow" data-act="tdSave" data-v="' + x.id + '">儲存</button></div></div>';
       var c = x.who === TJ ? ['#2B3438', '#F5C658'] : ['#FFE3CC', '#9A3412']; var cf = S.conf === 'td' + x.id;
       return '<div class="row" style="padding:6px 8px;border-radius:10px;background:' + (x.done ? '#F1FAF6' : '#FBF8F4') + ';align-items:flex-start"><input type="checkbox" data-mtodo="' + x.id + '"' + (x.done ? ' checked' : '') + ' style="width:20px;height:20px;accent-color:#0F5E4E;flex:none;margin-top:2px"><span class="grow"><span class="pill" style="background:' + c[0] + ';color:' + c[1] + '">' + esc(x.who) + '</span> <span style="' + (x.done ? 'text-decoration:line-through;color:var(--muted)' : '') + '">' + esc(x.text) + '</span><span class="tiny muted" style="display:block">' + (x.since ? '自 ' + esc(x.since) : '') + '</span></span><button class="btn sm ghost" data-act="tdEdit" data-v="' + x.id + '">編輯</button><button class="btn sm ' + (cf ? 'red' : 'ghost') + '" data-act="tdDel" data-v="' + x.id + '" style="' + (cf ? '' : 'color:var(--bad)') + '">' + (cf ? '確定？' : '刪除') + '</button></div>';
     }).join('');
-    h += '<div class="row"><select class="inp" id="tdWho_' + p.id + '" style="width:auto">' + mOpt([[TC, TC], [TJ, TJ]], (S.f.tdWho || {})[p.id] || TC) + '</select><input class="inp grow" id="tdNew_' + p.id + '" placeholder="新增待辦"><button class="btn sm" data-act="tdAdd" data-v="' + p.id + '">加入</button></div>';
+    h += '<div class="row"><select class="inp" id="tdWho_' + p.id + '" style="width:auto">' + mOpt([[TC, TC], [TJ, TJ]].concat(ORDER.filter(function(n){ return n !== 'Sara'; }).map(function(n){ return [n, n]; })), (S.f.tdWho || {})[p.id] || TC) + '</select><input class="inp grow" id="tdNew_' + p.id + '" placeholder="新增待辦"><button class="btn sm" data-act="tdAdd" data-v="' + p.id + '">加入</button></div>';
     var hist = ms.slice(0, idx).filter(function (m) { return m.date.slice(0, 7) === mtg.date.slice(0, 7); }).reverse().map(function (m) { return [m, (db.notes[m.id] || {})[p.id]]; }).filter(function (x) { return x[1] && x[1].trim(); });
     h += '<div class="row wrap"><button class="btn sm ghost" data-act="toggleOpen" data-v="mp' + p.id + '">' + (o ? '收合' : '經營規劃・連結' + (p.plan ? '' : '（未填）')) + '</button><button class="btn sm ghost" data-act="toggleOpen" data-v="mh' + p.id + '">' + (hs ? '收合本月紀錄' : '本月歷史紀錄（' + hist.length + '）') + '</button></div>';
-    if (o) h += '<label class="field">經營規劃<textarea class="inp" data-mp="' + p.id + '" data-mpf="plan" rows="4">' + esc(p.plan || '') + '</textarea></label>' + (p.links || []).map(function (l, i) { return '<div class="row"><a class="grow ell" href="' + esc(safeUrl(l.url)) + '" target="_blank" rel="noopener" style="font-weight:700">' + esc(l.title || l.url) + '</a><button class="btn sm ghost" data-act="mLinkDel" data-v="' + p.id + '|' + i + '" style="color:var(--bad)">移除</button></div>'; }).join('') + '<div class="row"><input class="inp" id="lkT_' + p.id + '" placeholder="名稱" style="width:38%"><input class="inp grow" id="lkU_' + p.id + '" placeholder="https://"><button class="btn sm" data-act="mLinkAdd" data-v="' + p.id + '">加入</button></div>';
+    if (o) h += '<label class="field">經營規劃<textarea class="inp" data-mp="' + p.id + '" data-mpf="plan" rows="4">' + esc(p.plan || '') + '</textarea></label>' + (p.links || []).map(function (l, i) { return '<div class="row"><a class="grow ell" href="' + esc(safeUrl(l.url)) + '" target="_blank" rel="noopener" style="font-weight:700">' + esc(l.title || l.url) + '</a><button class="btn sm ghost" data-act="mLinkDel" data-v="' + p.id + '|' + (l.id != null ? 'api-' + l.id : i) + '" style="color:var(--bad)">移除</button></div>'; }).join('') + '<div class="row"><input class="inp" id="lkT_' + p.id + '" placeholder="名稱" style="width:38%"><input class="inp grow" id="lkU_' + p.id + '" placeholder="https://"><button class="btn sm" data-act="mLinkAdd" data-v="' + p.id + '">加入</button></div>';
     if (hs) h += '<div class="sub" style="background:#F8F4EF">' + (hist.length ? hist.map(function (x) { return '<div class="small"><b>' + mdw(x[0].date) + '</b><div style="white-space:pre-wrap">' + esc(x[1]) + '</div></div>'; }).join('') : '<span class="small muted">這個月還沒有之前的紀錄</span>') + '</div>';
     return h + '</div>';
   }
@@ -1122,7 +1248,16 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       '<ol class="rules small"><li>按「下載備份檔」，iPhone 選「儲存到檔案」，Android 會存到「下載」。</li><li>按「開啟公司備份雲端資料夾」，在 Google 雲端按「＋」→「上傳」，選剛剛的檔案。</li></ol></div>' +
       '<div class="card"><h2>還原資料</h2><span class="muted small">換手機或資料不見時，選之前下載的備份檔（.json）就能救回來。還原會蓋掉這支手機目前的資料。</span>' +
       '<label class="upl">選擇備份檔<span class="small muted">HuiBang_backup_日期.json</span><input type="file" accept=".json,application/json" id="restoreFile" class="sr"></label>' +
-      (S.f.restore ? '<div class="warnbox">確定要用「' + esc(S.f.restore.name) + '」還原嗎？這支手機目前的資料會被取代。<div class="row"><button class="btn sm ghost" data-act="set" data-k="restore" data-v="">取消</button><button class="btn sm red" data-act="restoreGo">確定還原</button></div></div>' : '') + '</div>';
+      (S.f.restore ? '<div class="warnbox">確定要用「' + esc(S.f.restore.name) + '」還原嗎？這支手機目前的資料會被取代。<div class="row"><button class="btn sm ghost" data-act="set" data-k="restore" data-v="">取消</button><button class="btn sm red" data-act="restoreGo">確定還原</button></div></div>' : '') + '</div>' +
+      (function() {
+        var local = (DB.mtg.projects || []).filter(function(p) { return typeof p.id !== 'number'; });
+        var localM = (DB.mtg.meetings || []).filter(function(m) { return typeof m.id !== 'number'; });
+        if (!local.length && !localM.length) return '';
+        var r = S.f.migrateResult;
+        return '<div class="card"><h2>同步歷史資料到雲端</h2><span class="muted small">偵測到本機有尚未同步的資料：' + local.length + ' 個專案、' + localM.length + ' 次會議。點下方按鈕把資料推送到雲端。</span>' +
+          (r ? '<div class="' + (r.err ? 'warnbox' : 'sub') + '" style="font-size:13px">' + esc(r.msg) + '</div>' : '') +
+          '<button class="btn orange big" data-act="migrateLocal">同步到雲端</button></div>';
+      })();
   }
   function dl(name, text, type) {
     var blob = new Blob([text], { type: type }); var url = URL.createObjectURL(blob); var a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
@@ -1157,9 +1292,9 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     if (document.getElementById('apType')) S.f.ap = { type: val('apType'), project: val('apProject'), title: val('apTitle'), images: (S.f.ap || {}).images || [] };
     if (document.getElementById('lvDate')) S.f.lv = { date: val('lvDate'), span: val('lvSpan'), kind: val('lvKind'), reason: val('lvReason') };
     if (document.getElementById('ceTitle')) S.f.calForm = { cat: val('ceCat'), project: val('ceProj'), title: val('ceTitle'), date: val('ceDate'), time: val('ceTime') };
-    if (document.getElementById('dwDesc') && S.f.dw) { var f = S.f.dw; S.f.dw = { id: f.id, applicant: val('dwApplicant') || f.applicant, project: val('dwProject'), qty: val('dwQty'), due: val('dwDue'), by: val('dwBy'), maker: val('dwMaker'), room: document.getElementById('dwRoom') ? val('dwRoom') : f.room, desc: val('dwDesc'), note: val('dwNote') }; }
+    if (document.getElementById('dwDesc') && S.f.dw) { var f = S.f.dw; S.f.dw = { id: f.id, applicant: f.applicant, project: val('dwProject'), qty: val('dwQty'), due: val('dwDue'), by: val('dwBy'), maker: val('dwMaker'), room: document.getElementById('dwRoom') ? val('dwRoom') : f.room, desc: val('dwDesc'), note: val('dwNote') }; }
     if (document.getElementById('ntTitle')) S.f.note = { title: val('ntTitle'), body: val('ntBody') };
-    if (document.getElementById('acName')) S.f.ac = { name: val('acName'), url: val('acUrl'), user: val('acUser'), pw: val('acPw'), note: val('acNote') };
+    if (document.getElementById('acName')) { var acVis = []; document.querySelectorAll('[data-acvis]').forEach(function(cb){ if (cb.checked) acVis.push(cb.getAttribute('data-acvis')); }); S.f.ac = { name: val('acName'), url: val('acUrl'), user: val('acUser'), pw: val('acPw'), note: val('acNote'), visibleTo: acVis }; }
     if (document.getElementById('stUrl')) S.f.site = { title: val('stTitle'), url: val('stUrl') };
     if (document.getElementById('draft') && S.roomId) S.f['draft_' + S.roomId] = val('draft');
     document.querySelectorAll('[id^="re_t_"]').forEach(function (el) { var id = el.id.slice(5); S.f.edits = S.f.edits || {}; S.f.edits[id] = { title: el.value, note: val('re_n_' + id) }; });
@@ -1197,14 +1332,14 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
         userIdCache[S.me] = u.id;
         try { localStorage.setItem('hbm_me', S.me); } catch(e) {}
         S.tab = 'home'; S.view = null; S.f = {}; checkIp();
-        loadUserIds(function() { loadLogs(function() { loadDraws(function() { loadApprovals(render); }); }); });
+        loadUserIds(function() { loadLogs(function() { loadDraws(function() { loadApprovals(function() { render(); loadMtg(function(){}); loadChat(function(){}); }); }); }); }); subscribePush();
       });
     },
     register: function () { var n = val('rgName').trim(), r = val('rgRole'), hd = val('rgHire'), em = val('rgEmail').trim(), pw = val('rgPw'); if (!n || !hd || !em) return toast('請填寫所有欄位'); if (!/^\S+@\S+\.\S+$/.test(em)) return toast('Email 格式不對'); if (pw.length < 8 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) return toast('密碼至少 8 碼，要有英文和數字'); if (allAcc().some(function (a) { return a.email.toLowerCase() === em.toLowerCase(); })) return toast('這個 Email 已經註冊過'); if (allAcc().some(function (a) { return a.id === n; })) return toast('這個名字已經有人用了');
       DB.accounts.push({ email: em, id: n, full: n, role: r, hire: hd, pw: pw }); DB.hire[n] = hd; var co = DB.rooms.filter(function (x) { return x.company; })[0]; if (co && co.members.indexOf(n) < 0) co.members.push(n); save(); S.me = n; try { localStorage.setItem('hbm_me', n); } catch (e) {} S.f = {}; checkIp(); render(); },
     logout: function () { S.me = null; S.menu = false; S.view = null; try { localStorage.removeItem('hbm_me'); localStorage.removeItem('hb_token'); } catch (e) {} render(); },
     menu: function () { S.menu = !S.menu; if (S.menu && S.ipState !== 'ok') checkIp(); render(); },
-    tab: function (v) { S.tab = v; S.view = null; S.menu = false; S.conf = null; S._top = true; if (v === 'log') { if (isMgr()) loadAllLogs(S.f.progDay || dkey()); else loadLogs(render); } else if (v === 'draw') { loadDraws(render); return; } else if (v === 'home') { loadApprovals(render); return; } render(); },
+    tab: function (v) { S.tab = v; S.view = null; S.menu = false; S.conf = null; S._top = true; render(); if (v === 'log') { if (isMgr()) loadAllLogs(S.f.progDay || dkey()); else loadLogs(render); } else if (v === 'draw') { loadDraws(render); } else if (v === 'home') { loadApprovals(render); } else if (v === 'mtg') { loadMtg(render); } else if (v === 'chat') { loadChat(render); } },
     go: function (v) { S.view = v; S.menu = false; S.conf = null; S._top = true; if (v === 'settings') checkIp(); render(); },
     back: function () { if (S.view === 'settings' && S.f._fromTeam) { S.view = 'teamPunch'; } else S.view = null; S.f.atOpen = false; S.f.cf = null; S.f.msgSel = null; S.f.replyTo = null; S.conf = null; S._top = true; render(); },
     recheck: function () { checkIp(); render(); },
@@ -1237,16 +1372,18 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       } else { doPunch(null, null); }
     },
     readMentions: function () { DB.mentions.forEach(function (x) { if (x.to === S.me) x.read = true; }); save(); render(); },
-    drawApplyGo: function () { S.tab = 'draw'; S.view = null; S.f.dw = { applicant: S.me, project: '', qty: '', due: addDays(dkey(), 3), by: '不限', maker: '麗潔', desc: '', note: '' }; S._top = true; render(); },
+    drawApplyGo: function () { S.tab = 'draw'; S.view = null; S.f.dw = { applicant: role() === '美編' ? '客戶' : S.me, project: '', qty: '', due: addDays(dkey(), 3), by: '不限', maker: '麗潔', desc: '', note: '' }; S._top = true; render(); },
     homeLeave: function () { S.tab = 'home'; S.view = null; S.f.apShow = 'leave'; render(); setTimeout(function () { var e = document.getElementById('lvDate'); if (e) e.scrollIntoView({ block: 'center' }); }, 50); },
     // 簽核
     apForm: function (v) { S.f.apShow = v || null; render(); },
     apImgDel: function (v) { S.f.ap.images.splice(+v, 1); render(); },
     apSubmit: function () {
       var f = S.f.ap; if (!f.project.trim()) return toast('請選擇或輸入專案'); if (!f.title.trim()) return toast('請填寫簽核內容'); if (f.type === '請款' && !(f.images || []).length) return toast('請款需要上傳至少一張單據照片');
-      var d2 = { id: uid(), ts: Date.now(), type: f.type, title: f.project.trim() + '｜' + f.title.trim(), project: f.project.trim(), from: S.me, date: md(dkey()), status: 'pending', images: f.images || [] };
+      var apPri = val('apPriority') || '中', apDl = val('apDeadline') || '';
+      var d2 = { id: uid(), ts: Date.now(), type: f.type, title: f.project.trim() + '｜' + f.title.trim(), project: f.project.trim(), from: S.me, date: md(dkey()), status: 'pending', images: f.images || [], priority: apPri, deadline: apDl, comments: [] };
       DB.approvals.unshift(d2); S.f.ap = null; S.f.apShow = null; save(); toast('已送出簽核'); render();
-      var body = { type: f.type, title: d2.title, project: d2.project };
+      var body = { type: f.type, title: d2.title, project: d2.project, priority: apPri };
+      if (apDl) body.deadline = apDl;
       if (f.images && f.images.length) body.items = { imagesJson: JSON.stringify(f.images) };
       apiCall('POST', '/approvals', body, function(e, j) { if (!e && j && j.data) { d2.id = j.data.id; save(); } });
     },
@@ -1275,6 +1412,16 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       if (typeof aid === 'number') apiCall('DELETE', '/approvals/' + aid, null, function(){});
     },
     apDrop: function (v) { A.apCancel(v); },
+    apCmtAdd: function (v) {
+      var tx = val('cmt_' + v).trim(); if (!tx) return;
+      apiCall('POST', '/approvals/' + v + '/comments', { text: tx }, function(err, j) {
+        if (!err && j && j.data) {
+          var a = DB.approvals.filter(function(x) { return String(x.id) === String(v); })[0];
+          if (a) { a.comments = a.comments || []; a.comments.push({ id: j.data.id, text: j.data.text, by: j.data.user ? j.data.user.name : S.me, at: hm(new Date(j.data.createdAt)) }); save(); }
+          render();
+        }
+      });
+    },
     apResubmit: function (v) {
       var a = ap(v); var t = val('re_t_' + v).trim(); if (!t) return toast('簽核內容不能空白');
       var note = val('re_n_' + v).trim();
@@ -1326,67 +1473,98 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     planAdd: function () { var k = val('planDate'); if (!k || k <= dkey()) return toast('請選擇明天以後的日期'); if (!DB.logs.some(function (l) { return l.who === S.me && l.date === k; })) DB.logs.push({ id: uid(), who: S.me, date: k, project: '', task: '', progress: '未開始', note: '', ts: Date.now() }); S.f.planNew = null; save(); render(); },
     progDay: function (v) { S.f.progDay = addDays(S.f.progDay || dkey(), +v); if (isMgr()) loadAllLogs(S.f.progDay); render(); },
     // 製圖
-    drawNew: function () { S.f.dw = { applicant: isMgr() || S.me === '宛汝' ? S.me : '宛汝', project: '', qty: '', due: addDays(dkey(), 3), by: '不限', maker: '麗潔', desc: '', note: '' }; render(); },
+    drawNew: function () { S.f.dw = { applicant: role() === '美編' ? '客戶' : S.me, project: '', qty: '', due: addDays(dkey(), 3), by: '不限', maker: '麗潔', desc: '', note: '' }; render(); },
     drawSave: function () { var f = S.f.dw; var qty = f.qty ? Math.max(1, +f.qty) : null; var by = f.by === '不限' ? '' : f.by;
       if (f.id) { var d = dw(f.id); var ch = []; if (f.project.trim() && f.project.trim() !== d.project) ch.push('專案名稱 → ' + f.project.trim()); if (f.due && f.due !== d.due) ch.push('日期 ' + md(d.due) + ' → ' + md(f.due)); if (f.maker !== d.maker) ch.push('製圖者 → ' + f.maker); if (String(qty || '') !== String(d.qty || '')) ch.push('張數 → ' + (qty || '未定')); if (by !== (d.by || '')) ch.push('完成時間 → ' + (by || '不限')); if (f.desc.trim() && f.desc.trim() !== d.desc) ch.push('製圖說明');
-        Object.assign(d, { project: f.project.trim() || d.project, due: f.due || d.due, maker: f.maker, qty: qty, by: by, desc: f.desc.trim() || d.desc, note: f.note.trim() }); if (ch.length) notify(roomFor(d.room || d.project), '製圖申請已修改：' + d.project + '「' + d.desc.slice(0, 18) + '」' + ch.join('、') + '（' + S.me + ' 修改）', d.maker); S.f.dw = null; save(); toast('已更新');
+        Object.assign(d, { project: f.project.trim() || d.project, due: f.due || d.due, maker: f.maker, qty: qty, by: by, desc: f.desc.trim() || d.desc, note: f.note.trim() }); if (ch.length) notifySync(roomFor(d.room || d.project), '製圖申請已修改：' + d.project + '「' + d.desc.slice(0, 18) + '」' + ch.join('、') + '（' + S.me + ' 修改）', d.maker); S.f.dw = null; save(); toast('已更新');
         if (typeof d.id === 'number') { var mId = userIdCache[f.maker]; apiCall('PUT', '/draws/' + d.id, { project: d.project, due: d.due, byTime: d.by || null, qty: d.qty || null, description: d.desc, note: d.note || null, makerId: mId || undefined }, function(){}); }
         return render(); }
       if (!f.project.trim() || !f.due || !f.desc.trim()) return toast('請填寫專案、完成日和製圖說明');
       var d2 = { id: uid(), applicant: f.applicant, filedBy: S.me, project: f.project.trim(), qty: qty, due: f.due, by: by, maker: f.maker, room: f.room, desc: f.desc.trim(), note: f.note.trim(), status: 0, review: '', applyDate: md(dkey()) };
-      DB.draws.push(d2); notify(DB.rooms.filter(function (r) { return r.name === f.room; })[0] || roomFor(d2.project), '@' + d2.maker + ' 新的製圖申請：' + d2.project + '「' + d2.desc.slice(0, 24) + '」' + (qty ? qty + ' 張，' : '') + '希望 ' + md(d2.due) + (by ? ' ' + by + ' 前' : '') + '完成（' + S.me + ' 申請）', d2.maker); S.f.dw = null; save(); toast('已送出製圖申請'); render();
+      DB.draws.push(d2); notifySync(DB.rooms.filter(function (r) { return r.name === f.room; })[0] || roomFor(d2.project), '@' + d2.maker + ' 新的製圖申請：' + d2.project + '「' + d2.desc.slice(0, 24) + '」' + (qty ? qty + ' 張，' : '') + '希望 ' + md(d2.due) + (by ? ' ' + by + ' 前' : '') + '完成（' + S.me + ' 申請）', d2.maker); S.f.dw = null; save(); toast('已送出製圖申請'); render();
       var postBody = { project: d2.project, description: d2.desc, due: d2.due, byTime: d2.by || null, qty: d2.qty || null, note: d2.note || null };
       var aId = userIdCache[d2.applicant]; if (aId) postBody.applicantId = aId;
       var fId = userIdCache[d2.filedBy]; if (fId) postBody.filedById = fId;
       var mkId = userIdCache[d2.maker]; if (mkId) postBody.makerId = mkId;
       apiCall('POST', '/draws', postBody, function(e, j) { if (!e && j && j.data) { d2.id = j.data.id; save(); } }); },
     dwEdit: function (v) { var d = dw(v); S.f.dw = { id: d.id, project: d.project, qty: d.qty || '', due: d.due, by: d.by || '不限', maker: d.maker || '麗潔', desc: d.desc, note: d.note || '' }; S._top = true; render(); },
-    dwCancel: function (v) { twice('dw' + v, function () { var d = dw(v); DB.draws = DB.draws.filter(function (x) { return x !== d; }); notify(roomFor(d.room || d.project), '已取消製圖申請：' + d.project + '「' + d.desc.slice(0, 18) + '」（原訂 ' + md(d.due) + '，' + S.me + ' 取消）', d.maker); save(); render();
+    dwCancel: function (v) { twice('dw' + v, function () { var d = dw(v); DB.draws = DB.draws.filter(function (x) { return x !== d; }); notifySync(roomFor(d.room || d.project), '已取消製圖申請：' + d.project + '「' + d.desc.slice(0, 18) + '」（原訂 ' + md(d.due) + '，' + S.me + ' 取消）', d.maker); save(); render();
       if (typeof d.id === 'number') apiCall('DELETE', '/draws/' + d.id, null, function(){}); }); },
-    dwStart: function (v) { var d = dw(v); d.status = 1; notify(roomFor(d.room || d.project), d.maker + ' 開始製作：' + d.project + '「' + d.desc.slice(0, 18) + '」'); save(); toast('開始製作：' + d.project); render();
+    dwStart: function (v) { var d = dw(v); d.status = 1; notifySync(roomFor(d.room || d.project), d.maker + ' 開始製作：' + d.project + '「' + d.desc.slice(0, 18) + '」'); save(); toast('開始製作：' + d.project); render();
       if (typeof d.id === 'number') apiCall('PUT', '/draws/' + d.id + '/take', null, function(e, j) { if (!e && j && j.data) { var fr = drawFromApi(j.data); d.status = fr.status; d.maker = fr.maker; save(); } }); },
-    dwTake: function (v) { var d = dw(v); d.status = 1; d.maker = S.me; notify(roomFor(d.room || d.project), S.me + ' 接下製圖：' + d.project + '「' + d.desc.slice(0, 18) + '」'); save(); render();
+    dwTake: function (v) { var d = dw(v); d.status = 1; d.maker = S.me; notifySync(roomFor(d.room || d.project), S.me + ' 接下製圖：' + d.project + '「' + d.desc.slice(0, 18) + '」'); save(); render();
       if (typeof d.id === 'number') apiCall('PUT', '/draws/' + d.id + '/take', null, function(e, j) { if (!e && j && j.data) { var fr = drawFromApi(j.data); d.status = fr.status; d.maker = fr.maker; save(); } }); },
     drawNavPrev: function () { S.f.drawWeekOff = (+(S.f.drawWeekOff) || 0) - 1; render(); },
     drawNavNext: function () { S.f.drawWeekOff = (+(S.f.drawWeekOff) || 0) + 1; render(); },
-    dwSend: function (v) { var d = dw(v); var p = val('dwPath_' + v).trim(); if (!p) return toast('請填寫完稿位置'); d.status = 2; d.review = '待申請人確認'; d.fixNote = ''; d.path = p; var who = /^客戶：/.test(d.applicant) ? d.filedBy : d.applicant; notify(roomFor(d.room || d.project), '@' + who + ' ' + d.project + '「' + d.desc.slice(0, 18) + '」完成了，請確認。完稿：' + p, who); save(); toast('已送審'); render();
+    dwSend: function (v) { var d = dw(v); var p = val('dwPath_' + v).trim(); if (!p) return toast('請填寫完稿位置'); d.status = 2; d.review = '待申請人確認'; d.fixNote = ''; d.path = p; var who = /^客戶：/.test(d.applicant) ? d.filedBy : d.applicant; notifySync(roomFor(d.room || d.project), '@' + who + ' ' + d.project + '「' + d.desc.slice(0, 18) + '」完成了，請確認。完稿：' + p, who); save(); toast('已送審'); render();
       if (typeof d.id === 'number') apiCall('PUT', '/draws/' + d.id + '/send', { path: p }, function(e, j) { if (!e && j && j.data) { var fr = drawFromApi(j.data); Object.assign(d, { status: fr.status, review: fr.review, path: fr.path }); save(); } }); },
     dwPass: function (v) { var d = dw(v); d.status = 3; d.review = '已通過'; d.doneDate = md(dkey()); save(); toast('已通過：' + d.project); render();
       if (typeof d.id === 'number') apiCall('PUT', '/draws/' + d.id + '/pass', null, function(e, j) { if (!e && j && j.data) { var fr = drawFromApi(j.data); d.status = fr.status; d.review = fr.review; save(); } }); },
-    dwFix: function (v) { var t = val('dwFix').trim(); if (!t) return toast('請寫下要修改的地方'); var d = dw(v); d.status = 1; d.review = '需修改'; d.fixNote = t; S.f.fixId = null; notify(roomFor(d.room || d.project), '@' + d.maker + ' ' + d.project + ' 需要修改：' + t, d.maker); save(); render();
+    dwFix: function (v) { var t = val('dwFix').trim(); if (!t) return toast('請寫下要修改的地方'); var d = dw(v); d.status = 1; d.review = '需修改'; d.fixNote = t; S.f.fixId = null; notifySync(roomFor(d.room || d.project), '@' + d.maker + ' ' + d.project + ' 需要修改：' + t, d.maker); save(); render();
       if (typeof d.id === 'number') apiCall('PUT', '/draws/' + d.id + '/fix', { reviewNote: t }, function(){}); },
     // 聊天
-    openRoom: function (v) { S.roomId = v; S.view = 'room'; S.roomTab = 'chat'; S.f.menuRoom = null; S.f.atOpen = false; S.f.cf = null; S.f.msgSel = null; S.menu = false; render(); },
+    openRoom: function (v) { S.roomId = v; S.view = 'room'; S.roomTab = 'chat'; S.f.menuRoom = null; S.f.atOpen = false; S.f.cf = null; S.f.msgSel = null; S.menu = false; render();
+      if (typeof v === 'number' || (typeof v === 'string' && /^\d+$/.test(v))) {
+        var rid = typeof v === 'string' ? parseInt(v, 10) : v;
+        apiCall('GET', '/chat/rooms/' + rid + '/messages', null, function(err, j) {
+          if (!err && j && j.data) {
+            var r = DB.rooms.filter(function(x) { return x.id == rid; })[0]; if (!r) return;
+            var apiIds = {}; j.data.forEach(function(m) { apiIds[m.id] = true; });
+            r.msgs = r.msgs.filter(function(m) { return typeof m.id !== 'number'; }).concat(j.data.map(function(m) {
+              return { id: m.id, who: m.who, text: m.text || '', img: m.img || null, file: m.file || null,
+                recalled: m.recalled, sys: m.sys, mentions: [], t: m.t,
+                reply: m.replyTo ? { who: '', text: '' } : null };
+            })).sort(function(a, b) { return a.t - b.t; });
+            save(); render();
+          }
+        });
+      } },
     roomTab: function (v) { S.roomTab = v; S.conf = null; S.f.atOpen = false; S.f.cf = null; S._top = true; render(); },
     rmFav: function (v) { var r = DB.rooms.filter(function (x) { return x.id === v; })[0]; r.favBy = r.favBy || []; var i = r.favBy.indexOf(S.me); if (i >= 0) r.favBy.splice(i, 1); else r.favBy.push(S.me); S.f.menuRoom = null; save(); render(); },
     rmMute: function (v) { var r = DB.rooms.filter(function (x) { return x.id === v; })[0]; r.mutedBy = r.mutedBy || []; var i = r.mutedBy.indexOf(S.me); if (i >= 0) r.mutedBy.splice(i, 1); else r.mutedBy.push(S.me); S.f.menuRoom = null; save(); render(); },
-    rmLeave: function (v) { twice('lv' + v, function () { var r = DB.rooms.filter(function (x) { return x.id === v; })[0]; r.members = r.members.filter(function (n) { return n !== S.me; }); r.msgs.push({ id: uid(), sys: true, text: S.me + ' 退出了群組', t: Date.now() }); S.f.menuRoom = null; save(); render(); }); },
-    rmDel: function (v) { twice('rd' + v, function () { DB.rooms = DB.rooms.filter(function (x) { return x.id !== v; }); S.f.menuRoom = null; save(); render(); }); },
+    rmLeave: function (v) { twice('lv' + v, function () { var r = DB.rooms.filter(function (x) { return x.id == v; })[0]; r.members = r.members.filter(function (n) { return n !== S.me; }); r.msgs.push({ id: uid(), sys: true, text: S.me + ' 退出了群組', t: Date.now() }); S.f.menuRoom = null; save(); render();
+      if (typeof r.id === 'number' && S.userId) apiCall('DELETE', '/chat/rooms/' + r.id + '/members/' + S.userId, null, function(){}); }); },
+    rmDel: function (v) { twice('rd' + v, function () { var rid = DB.rooms.filter(function(x) { return x.id == v; })[0]; DB.rooms = DB.rooms.filter(function (x) { return x.id != v; }); S.f.menuRoom = null; save(); render();
+      if (rid && typeof rid.id === 'number') apiCall('DELETE', '/chat/rooms/' + rid.id, null, function(){}); }); },
     nrMember: function (v) { var f = S.f.nr || { members: [S.me] }; f.name = val('nrName'); f.drive = val('nrDrive'); var i = f.members.indexOf(v); if (i >= 0) f.members.splice(i, 1); else f.members.push(v); S.f.nr = f; render(); },
-    nrCreate: function () { var name = val('nrName').trim(); if (!name) return toast('請輸入聊天室名稱'); var f = S.f.nr || { members: [S.me] }; var r = { id: uid(), name: name, members: f.members.indexOf(S.me) >= 0 ? f.members.slice() : f.members.concat([S.me]), driveUrl: safeUrl(val('nrDrive')), createdBy: S.me, favBy: [], mutedBy: [], reads: {}, pins: [], accounts: [], sites: [], notes: [], msgs: [{ id: uid(), sys: true, text: S.me + ' 建立了群組', t: Date.now() }] }; DB.rooms.unshift(r); S.f.nr = null; save(); A.openRoom(r.id); },
+    nrCreate: function () { var name = val('nrName').trim(); if (!name) return toast('請輸入聊天室名稱'); var f = S.f.nr || { members: [S.me] }; var members = f.members.indexOf(S.me) >= 0 ? f.members.slice() : f.members.concat([S.me]); var r = { id: uid(), name: name, members: members, driveUrl: safeUrl(val('nrDrive')), createdBy: S.me, favBy: [], mutedBy: [], reads: {}, pins: [], accounts: [], sites: [], notes: [], msgs: [{ id: uid(), sys: true, text: S.me + ' 建立了群組', t: Date.now() }] }; DB.rooms.unshift(r); S.f.nr = null; save(); A.openRoom(r.id);
+      var memberNames = members.filter(function(n) { return n !== S.me; });
+      apiCall('POST', '/chat/rooms', { name: name, memberNames: memberNames, driveUrl: r.driveUrl || null }, function(err, j) {
+        if (!err && j && j.data && j.data.id) { r.id = j.data.id; S.roomId = r.id; save(); render(); }
+      }); },
     atToggle: function () { S.f.atOpen = !S.f.atOpen; render(); },
     attachToggle: function () { S.f.attachOpen = !S.f.attachOpen; S.f.cf = null; render(); },
-    atPick: function (v) { var d = (S.f['draft_' + S.roomId] || '').replace(/@([^\s@]*)$/, ''); S.f['draft_' + S.roomId] = (d && !/\s$/.test(d) ? d + ' ' : d) + '@' + v + ' '; S.f.atOpen = false; render(); var t = document.getElementById('draft'); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } },
+    atPick: function (v) { var d = (S.f['draft_' + S.roomId] || '').replace(/@([^\s@]*)$/, ''); S.f['draft_' + S.roomId] = (d && !/\s$/.test(d) ? d + ' ' : d) + '@' + v + ' '; S.f.atOpen = false; _draw(); var t = document.getElementById('draft'); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } },
     cfToggle: function () { S.f.cf = S.f.cf ? null : 1; S.f.attachOpen = false; render(); },
     cfSend: function () { var r = room(); var u = safeUrl(val('cfUrl')); if (!u) return toast('請貼上雲端檔案連結'); r.msgs.push({ id: uid(), who: S.me, file: { name: val('cfName').trim() || '雲端檔案', url: u }, t: Date.now(), mentions: [] }); S.f.cf = null; save(); render(); },
     send: function () { var r = room(); var text = (S.f['draft_' + r.id] || '').trim(); if (!text) return;
       var to = r.members.filter(function (n) { return n !== S.me && (/@All(?![A-Za-z])/.test(text) || text.indexOf('@' + n) >= 0); });
       var rp = S.f.replyTo ? msg(r, S.f.replyTo) : null;
-      r.msgs.push({ id: uid(), who: S.me, text: text, t: Date.now(), mentions: to, reply: rp ? { who: rp.who, text: (rp.text || '［圖片］').slice(0, 40) } : null });
+      var localMsg = { id: uid(), who: S.me, text: text, t: Date.now(), mentions: to, reply: rp ? { who: rp.who, text: (rp.text || '［圖片］').slice(0, 40) } : null };
+      r.msgs.push(localMsg);
       to.forEach(function (n) { DB.mentions.push({ id: uid(), to: n, from: S.me, roomId: r.id, room: r.name, text: text.slice(0, 80), time: stamp(), read: false }); });
-      DB.mentions = DB.mentions.slice(-300); S.f['draft_' + r.id] = ''; S.f.atOpen = false; S.f.replyTo = null; save(); render(); },
+      DB.mentions = DB.mentions.slice(-300); S.f['draft_' + r.id] = ''; S.f.atOpen = false; S.f.replyTo = null; save(); render();
+      if (typeof r.id === 'number') {
+        var body = { text: text };
+        if (rp && typeof rp.id === 'number') body.replyTo = rp.id;
+        apiCall('POST', '/chat/rooms/' + r.id + '/messages', body, function(err, j) {
+          if (!err && j && j.data) { localMsg.id = j.data.id; save(); }
+        });
+      } },
     msgSel: function (v) { S.f.msgSel = S.f.msgSel === v ? null : v; S._scrollEnd = false; render(); },
-    msgReply: function (v) { S.f.replyTo = v; S.f.msgSel = null; render(); var t = document.getElementById('draft'); if (t) t.focus(); },
+    msgReply: function (v) { S.f.replyTo = v; S.f.msgSel = null; _draw(); var t = document.getElementById('draft'); if (t) t.focus(); },
     msgPin: function (v) { var r = room(); r.pins = r.pins || []; var i = r.pins.indexOf(v); if (i >= 0) r.pins.splice(i, 1); else r.pins.push(v); S.f.msgSel = null; save(); S._scrollEnd = false; render(); },
     unpin: function (v) { A.msgPin(v); },
-    msgRecall: function (v) { twice('rc' + v, function () { var m = msg(room(), v); m.recalled = true; m.text = ''; m.img = ''; m.file = null; S.f.msgSel = null; save(); S._scrollEnd = false; render(); }); },
-    msgSaveEdit: function (v) { var t = val('editMsg').trim(); if (!t) return; var m = msg(room(), v); m.text = t; m.edited = true; S.f.editId = null; S.f.msgSel = null; save(); S._scrollEnd = false; render(); },
+    msgRecall: function (v) { twice('rc' + v, function () { var m = msg(room(), v); m.recalled = true; m.text = ''; m.img = ''; m.file = null; S.f.msgSel = null; save(); S._scrollEnd = false; render();
+      if (typeof m.id === 'number') apiCall('PUT', '/chat/messages/' + m.id, { recall: true }, function(){}); }); },
+    msgSaveEdit: function (v) { var t = val('editMsg').trim(); if (!t) return; var m = msg(room(), v); m.text = t; m.edited = true; S.f.editId = null; S.f.msgSel = null; save(); S._scrollEnd = false; render();
+      if (typeof m.id === 'number') apiCall('PUT', '/chat/messages/' + m.id, { text: t }, function(){}); },
     noteSave: function () { var r = room(); var f = S.f.note || {}; if (!(f.title || '').trim() && !(f.body || '').trim()) return; r.notes = r.notes || []; if (S.f.noteId) r.notes.forEach(function (n) { if (n.id === S.f.noteId) { n.title = f.title.trim(); n.body = f.body; } }); else r.notes.push({ id: uid(), title: f.title.trim(), body: f.body, by: S.me, at: stamp() }); S.f.noteId = null; S.f.note = null; save(); render(); },
     noteEdit: function (v) { var n = room().notes.filter(function (x) { return x.id === v; })[0]; S.f.noteId = v; S.f.note = { title: n.title, body: n.body }; S._top = true; render(); },
     noteCancel: function () { S.f.noteId = null; S.f.note = null; render(); },
     noteDel: function (v) { twice('nt' + v, function () { var r = room(); r.notes = r.notes.filter(function (x) { return x.id !== v; }); save(); render(); }); },
-    acSave: function () { var r = room(); var f = S.f.ac || {}; if (!(f.name || '').trim()) return toast('請輸入名稱'); r.accounts = r.accounts || []; var rec = { name: f.name.trim(), url: f.url.trim(), user: f.user.trim(), pw: f.pw, note: f.note.trim() }; if (S.f.acId) r.accounts.forEach(function (a) { if (a.id === S.f.acId) Object.assign(a, rec); }); else r.accounts.push(Object.assign({ id: uid(), by: S.me, at: stamp() }, rec)); S.f.acId = null; S.f.ac = null; save(); render(); },
-    acEdit: function (v) { var a = room().accounts.filter(function (x) { return x.id === v; })[0]; S.f.acId = v; S.f.ac = { name: a.name, url: a.url, user: a.user, pw: a.pw, note: a.note }; S._top = true; render(); },
+    acSave: function () { var r = room(); var f = S.f.ac || {}; if (!(f.name || '').trim()) return toast('請輸入名稱'); var acVis = []; document.querySelectorAll('[data-acvis]').forEach(function(cb){ if (cb.checked) acVis.push(cb.getAttribute('data-acvis')); }); r.accounts = r.accounts || []; var rec = { name: f.name.trim(), url: f.url.trim(), user: f.user.trim(), pw: f.pw, note: f.note.trim(), visibleTo: acVis }; if (S.f.acId) r.accounts.forEach(function (a) { if (a.id === S.f.acId) Object.assign(a, rec); }); else r.accounts.push(Object.assign({ id: uid(), by: S.me, at: stamp() }, rec)); S.f.acId = null; S.f.ac = null; save(); render(); },
+    acEdit: function (v) { var a = room().accounts.filter(function (x) { return x.id === v; })[0]; S.f.acId = v; S.f.ac = { name: a.name, url: a.url, user: a.user, pw: a.pw, note: a.note, visibleTo: a.visibleTo || [] }; S._top = true; render(); },
     acCancel: function () { S.f.acId = null; S.f.ac = null; render(); },
     acDel: function (v) { twice('ac' + v, function () { var r = room(); r.accounts = r.accounts.filter(function (x) { return x.id !== v; }); save(); render(); }); },
     copy: function (v) { if (!v) return; (navigator.clipboard ? navigator.clipboard.writeText(v) : Promise.reject()).then(function () { toast('已複製'); }, function () { toast('無法複製，請長按文字複製'); }); S.f.msgSel = null; },
@@ -1397,27 +1575,177 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
     driveSave: function () { var r = room(); var u = safeUrl(val('driveUrl')); if (!u) return toast('請貼上雲端資料夾連結'); r.driveUrl = u; S.f.driveEdit = null; save(); render(); },
     driveDel: function () { twice('drv', function () { var r = room(); r.driveUrl = ''; r.msgs.push({ id: uid(), sys: true, text: S.me + ' 移除了雲端資料夾連結', t: Date.now() }); save(); render(); }); },
     // 週會
-    mtgNav: function (v) { var ms = mtgList(), i = ms.indexOf(curMtg()) + (+v); if (i >= 0 && i < ms.length) S.f.mtgId = ms[i].id; render(); },
-    mtgNew: function () { var date = nextWedKey(); var ex = mdb().meetings.filter(function (m) { return m.date === date; })[0]; if (ex) { S.f.mtgId = ex.id; toast(md(date) + ' 的週會已經建立了'); return render(); } var id = 'm' + Date.now(); mdb().meetings.push({ id: id, date: date, time: '09:30', place: '辦公室', topic: '各專案執行進度及規劃', attendees: ['孟宏 Jason', '宛汝', '麗潔', '佳勲'] }); S.f.mtgId = id; save(); toast('已建立 ' + md(date) + ' 週會'); render(); },
-    mtgHeld: function (v) { var m = curMtg(); var want = v === '1'; m.held = m.held === want ? null : want; S.f.cr = null; save(); render(); },
-    crEdit: function () { S.f.cr = curMtg().cancelReason || ''; render(); },
-    crCancel: function () { var m = curMtg(); if (!(m.cancelReason || '').trim()) m.held = null; S.f.cr = null; save(); render(); },
-    crSave: function () { var m = curMtg(); m.cancelReason = val('crIn').trim(); S.f.cr = null; save(); render(); },
-    mtgAtt: function (v) { var m = curMtg(); m.attendees = m.attendees || []; var i = m.attendees.indexOf(v); if (i >= 0) m.attendees.splice(i, 1); else m.attendees.push(v); var P = ['孟宏 Jason', '宛汝', '麗潔', '佳勲']; m.attendees.sort(function (a, b) { return P.indexOf(a) - P.indexOf(b); }); save(); render(); },
+    mtgNav: function (v) {
+      var ms = mtgList(), i = ms.indexOf(curMtg()) + (+v);
+      if (i >= 0 && i < ms.length) {
+        var nm = ms[i]; S.f.mtgId = nm.id;
+        if (typeof nm.id === 'number' && !DB.mtg.notes[nm.id]) {
+          apiCall('GET', '/mtg/notes', null, function(e,jn){ if (!e && jn && jn.data) { DB.mtg.notes = jn.data; save(); } render(); });
+          return;
+        }
+      }
+      render();
+    },
+    mtgNew: function () { S.f.mtgNewForm = { date: nextWedKey(), time: '09:30', place: '辦公室', topic: '', attendees: [] }; render(); },
+    mtgNewAtt: function (v) {
+      if (!S.f.mtgNewForm) return;
+      // 點出席人員前先保存目前輸入值，避免 render() 重繪後日期/時間遺失
+      var dEl = document.getElementById('mtgNewDate'), tEl = document.getElementById('mtgNewTime'), pEl = document.getElementById('mtgNewPlace');
+      if (dEl && dEl.value) S.f.mtgNewForm.date = dEl.value;
+      if (tEl && tEl.value) S.f.mtgNewForm.time = tEl.value;
+      if (pEl) S.f.mtgNewForm.place = pEl.value;
+      var atts = S.f.mtgNewForm.attendees || [];
+      var i = atts.indexOf(v);
+      if (i >= 0) atts.splice(i, 1); else atts.push(v);
+      S.f.mtgNewForm.attendees = atts; render();
+    },
+    mtgNewConfirm: function () {
+      var date = val('mtgNewDate'); if (!date) return toast('請選擇日期');
+      var time = val('mtgNewTime') || '09:30';
+      var place = val('mtgNewPlace') || '辦公室';
+      var topic = val('mtgNewTopic') || '';
+      var attendees = (S.f.mtgNewForm || {}).attendees || ORDER.filter(function(n){ return n !== 'Sara'; });
+      var ex = mdb().meetings.filter(function (m) { return m.date === date; })[0];
+      if (ex) { S.f.mtgId = ex.id; S.f.mtgNewForm = null; toast(md(date) + ' 的週會已存在'); return render(); }
+      S.f.mtgNewForm = null;
+      apiCall('POST', '/mtg/meetings', { date: date, time: time, place: place, topic: topic, attendees: attendees }, function(err, j) {
+        if (!err && j && j.data) {
+          var m = j.data; m.attendees = m.attendees || attendees; m.cancelReason = '';
+          mdb().meetings.push(m); S.f.mtgId = m.id;
+        } else {
+          var id = 'm' + Date.now();
+          mdb().meetings.push({ id: id, date: date, time: time, place: place, topic: topic, attendees: attendees });
+          S.f.mtgId = id;
+        }
+        var compRoom = DB.rooms.filter(function(r) { return r.company; })[0];
+        if (compRoom) notifyAllSync(compRoom, '@All 通知：' + mdw(date) + ' 有週會（' + time + ' ' + (place||'辦公室') + '），請準時參加！');
+        save(); toast('已建立 ' + md(date) + ' 週會'); render();
+      });
+    },
+    mtgDel: function () { twice('mtgDel', function () {
+      var m = curMtg(); if (!m) return;
+      var cr2 = DB.rooms.filter(function(r) { return r.company; })[0];
+      if (cr2) notifyAllSync(cr2, '@All 通知：' + mdw(m.date) + ' 的週會已取消');
+      mdb().meetings = mdb().meetings.filter(function(x) { return x.id != m.id; });
+      delete mdb().notes[m.id]; S.f.mtgId = null; save(); toast('已刪除週會紀錄'); render();
+      if (typeof m.id === 'number') apiCall('DELETE', '/mtg/meetings/' + m.id, null, function(){});
+    }); },
+    mtgTimeSave: function () {
+      var m = curMtg(); if (!m) return;
+      var t2 = val('mtgTimeInp'), d2 = val('mtgDateInp');
+      if (!t2 && !d2) return toast('請填寫日期或時間');
+      var oldDate = m.date, oldTime = m.time;
+      if (d2) m.date = d2;
+      if (t2) m.time = t2;
+      S.f.mtgEdit = null; save(); toast('已更新：' + m.date + ' ' + m.time); render();
+      if (typeof m.id === 'number') {
+        var body = {}; if (d2) body.date = d2; if (t2) body.time = t2;
+        apiCall('PUT', '/mtg/meetings/' + m.id, body, function(){});
+      }
+      // 日期有變動時自動通知公司群組
+      if (d2 && d2 !== oldDate) {
+        var cr3 = DB.rooms.filter(function(r) { return r.company; })[0];
+        if (cr3) notifyAllSync(cr3, '@All 通知：週會時間已更新，改為 ' + mdw(m.date) + '（' + m.time + ' ' + (m.place||'辦公室') + '），請注意！');
+      } else if (t2 && t2 !== oldTime) {
+        var cr4 = DB.rooms.filter(function(r) { return r.company; })[0];
+        if (cr4) notifyAllSync(cr4, '@All 通知：' + mdw(m.date) + ' 週會時間調整為 ' + m.time + '，請注意！');
+      }
+    },
+    mtgAtt: function (v) {
+      var m = curMtg(); m.attendees = m.attendees || []; var i = m.attendees.indexOf(v);
+      if (i >= 0) m.attendees.splice(i, 1); else m.attendees.push(v);
+      m.attendees.sort(function (a, b) { return ORDER.indexOf(a) - ORDER.indexOf(b); });
+      save(); render();
+      if (typeof m.id === 'number') apiCall('PUT', '/mtg/meetings/' + m.id, { attendees: m.attendees }, function(){});
+    },
     npOpen: function () { S.f.np = { name: '', owner: '宛汝', designer: '' }; render(); },
-    npAdd: function () { var nm = val('npName').trim(); if (!nm) return toast('請輸入專案名稱'); if (mdb().projects.some(function (p) { return p.name === nm && p.status !== '結案'; })) return toast('已經有這個專案了'); mdb().projects.unshift({ id: 'p' + Date.now(), name: nm, owner: val('npOwner'), designer: val('npDesigner'), status: '進行中', plan: '', links: [] }); S.f.np = null; save(); toast('已新增專案：' + nm); render(); },
+    npAdd: function () {
+      var nm = val('npName').trim(); if (!nm) return toast('請輸入專案名稱');
+      if (mdb().projects.some(function (p) { return p.name === nm && p.status !== '結案'; })) return toast('已經有這個專案了');
+      var owner = val('npOwner'), designer = val('npDesigner');
+      apiCall('POST', '/mtg/projects', { name: nm, owner: owner, designer: designer }, function(err, j) {
+        if (!err && j && j.data) {
+          mdb().projects.unshift({ id: j.data.id, name: j.data.name, owner: j.data.owner||'', designer: j.data.designer||'', status: '進行中', plan: '', links: [] });
+        } else {
+          mdb().projects.unshift({ id: 'p' + Date.now(), name: nm, owner: owner, designer: designer, status: '進行中', plan: '', links: [] });
+        }
+        S.f.np = null; save(); toast('已新增專案：' + nm); render();
+      });
+    },
     renStart: function (v) { S.f.ren = { id: v, name: mProj(v).name }; render(); },
-    renSave: function (v) { var nm = val('renIn').trim(); if (!nm) return; if (mdb().projects.some(function (p) { return p.id !== v && p.name === nm && p.status !== '結案'; })) return toast('已經有「' + nm + '」這個專案了'); mProj(v).name = nm; S.f.ren = null; save(); render(); },
-    pdDel: function (v) { var db = mdb(); db.projects = db.projects.filter(function (p) { return p.id !== v; }); db.todos = db.todos.filter(function (x) { return x.pid !== v; }); Object.keys(db.notes).forEach(function (m) { delete db.notes[m][v]; }); S.f.pdDel = null; save(); toast('已刪除專案'); render(); },
-    mResume: function (v) { mProj(v).status = '進行中'; save(); render(); },
-    mSame: function (v) { var ms = mtgList(), mtg = curMtg(), idx = ms.indexOf(mtg); for (var i = idx - 1; i >= 0; i--) { var tx = (mdb().notes[ms[i].id] || {})[v]; if (tx && tx.trim()) { mdb().notes[mtg.id] = mdb().notes[mtg.id] || {}; mdb().notes[mtg.id][v] = tx; save(); return render(); } } toast('沒有上週的紀錄'); },
-    mNone: function (v) { var mtg = curMtg(); mdb().notes[mtg.id] = mdb().notes[mtg.id] || {}; mdb().notes[mtg.id][v] = '無'; save(); render(); },
-    tdAdd: function (v) { var tx = val('tdNew_' + v).trim(); if (!tx) return; var who = val('tdWho_' + v); S.f.tdWho = S.f.tdWho || {}; S.f.tdWho[v] = who; mdb().todos.push({ id: 't' + Date.now(), pid: v, who: who, text: tx, since: md(curMtg().date), done: false }); save(); render(); },
-    tdEdit: function (v) { var x = mdb().todos.filter(function (y) { return y.id === v; })[0]; S.f.tdEd = { id: v, who: x.who, text: x.text }; render(); },
-    tdSave: function (v) { var tx = val('tdEdText').trim(); if (!tx) return; var x = mdb().todos.filter(function (y) { return y.id === v; })[0]; x.text = tx; x.who = val('tdEdWho'); S.f.tdEd = null; save(); render(); },
-    tdDel: function (v) { twice('td' + v, function () { mdb().todos = mdb().todos.filter(function (y) { return y.id !== v; }); save(); render(); }); },
-    mLinkAdd: function (v) { var u = safeUrl(val('lkU_' + v)); if (!u) return toast('請輸入網址'); var p = mProj(v); p.links = (p.links || []).concat([{ title: val('lkT_' + v).trim() || u, url: u }]); save(); render(); },
-    mLinkDel: function (v) { var a = v.split('|'); mProj(a[0]).links.splice(+a[1], 1); save(); render(); },
+    renSave: function (v) {
+      var nm = val('renIn').trim(); if (!nm) return;
+      if (mdb().projects.some(function (p) { return p.id != v && p.name === nm && p.status !== '結案'; })) return toast('已經有「' + nm + '」這個專案了');
+      var p = mProj(v); p.name = nm; S.f.ren = null; save(); render();
+      if (typeof p.id === 'number') apiCall('PUT', '/mtg/projects/' + p.id, { name: nm }, function(){});
+    },
+    pdDel: function (v) {
+      var db = mdb();
+      db.projects = db.projects.filter(function (p) { return p.id != v; });
+      db.todos = db.todos.filter(function (x) { return x.pid != v; });
+      Object.keys(db.notes).forEach(function (m) { delete db.notes[m][v]; });
+      S.f.pdDel = null; save(); toast('已刪除專案'); render();
+      if (!isNaN(+v) && +v > 0) apiCall('DELETE', '/mtg/projects/' + v, null, function(){});
+    },
+    mResume: function (v) {
+      var p = mProj(v); p.status = '進行中'; save(); render();
+      if (typeof p.id === 'number') apiCall('PUT', '/mtg/projects/' + p.id, { status: '進行中' }, function(){});
+    },
+    mSame: function (v) {
+      var ms = mtgList(), mtg = curMtg(), idx = ms.indexOf(mtg);
+      for (var i = idx - 1; i >= 0; i--) { var tx = (mdb().notes[ms[i].id] || {})[v]; if (tx && tx.trim()) { mdb().notes[mtg.id] = mdb().notes[mtg.id] || {}; mdb().notes[mtg.id][v] = tx; save();
+        if (typeof mtg.id === 'number') apiCall('PUT', '/mtg/meetings/' + mtg.id + '/notes/' + v, { content: tx }, function(){});
+        return render(); } } toast('沒有上週的紀錄');
+    },
+    mNone: function (v) {
+      var mtg = curMtg(); mdb().notes[mtg.id] = mdb().notes[mtg.id] || {}; mdb().notes[mtg.id][v] = '無'; save(); render();
+      if (typeof mtg.id === 'number') apiCall('PUT', '/mtg/meetings/' + mtg.id + '/notes/' + v, { content: '無' }, function(){});
+    },
+    tdAdd: function (v) {
+      var tx = val('tdNew_' + v).trim(); if (!tx) return;
+      var who = val('tdWho_' + v); S.f.tdWho = S.f.tdWho || {}; S.f.tdWho[v] = who;
+      var since = md(curMtg().date);
+      apiCall('POST', '/mtg/todos', { projectId: +v || v, assignee: who, text: tx, since: since }, function(err, j) {
+        var newTodo = (!err && j && j.data)
+          ? { id: j.data.id, pid: j.data.project_id, who: j.data.assignee, text: j.data.text, since: j.data.since||since, done: false, doneIn: '' }
+          : { id: 't' + Date.now(), pid: v, who: who, text: tx, since: since, done: false, doneIn: '' };
+        mdb().todos.push(newTodo); save(); render();
+      });
+    },
+    tdEdit: function (v) { var x = mdb().todos.filter(function (y) { return y.id == v; })[0]; if (!x) return; S.f.tdEd = { id: v, who: x.who, text: x.text }; render(); },
+    tdSave: function (v) {
+      var tx = val('tdEdText').trim(); if (!tx) return;
+      var x = mdb().todos.filter(function (y) { return y.id == v; })[0]; if (!x) return;
+      x.text = tx; x.who = val('tdEdWho'); S.f.tdEd = null; save(); render();
+      if (typeof x.id === 'number') apiCall('PUT', '/mtg/todos/' + x.id, { text: tx, assignee: x.who }, function(){});
+    },
+    tdDel: function (v) { twice('td' + v, function () {
+      var x = mdb().todos.filter(function (y) { return y.id == v; })[0];
+      mdb().todos = mdb().todos.filter(function (y) { return y.id != v; }); save(); render();
+      if (x && typeof x.id === 'number') apiCall('DELETE', '/mtg/todos/' + x.id, null, function(){});
+    }); },
+    mLinkAdd: function (v) {
+      var u = safeUrl(val('lkU_' + v)); if (!u) return toast('請輸入網址');
+      var t = val('lkT_' + v).trim() || u; var p = mProj(v);
+      p.links = (p.links || []).concat([{ title: t, url: u }]);
+      save(); render();
+      if (typeof p.id === 'number') {
+        apiCall('POST', '/mtg/projects/' + p.id + '/links', { title: t, url: u }, function(err, j) {
+          if (!err && j && j.data) { var last = p.links[p.links.length - 1]; if (last && last.id == null) last.id = j.data.id; save(); }
+        });
+      }
+    },
+    mLinkDel: function (v) {
+      var a = v.split('|'); var pid = a[0], ref = a[1]; var p = mProj(pid); if (!p) return;
+      if (ref && ref.indexOf('api-') === 0) {
+        var linkId = ref.slice(4);
+        p.links = p.links.filter(function(l) { return String(l.id) !== linkId; });
+        apiCall('DELETE', '/mtg/links/' + linkId, null, function(){});
+      } else {
+        p.links.splice(+ref, 1);
+      }
+      save(); render();
+    },
     // 主管
     laHide: function (v) { var h = S.f.laHide || {}; h[v] = !h[v]; S.f.laHide = h; render(); },
     hireSave: function (v) { var d = val('hrDate'); DB.hire[v] = d; DB.usedBefore[v] = +val('hrBefore') || 0; S.f.hireEd = null; save(); toast('已儲存'); render(); },
@@ -1437,6 +1765,78 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
       });
     },
     backupJson: function () { DB.lastBackup = Date.now(); save(); var data = JSON.parse(JSON.stringify(DB)); data.__backup = { app: '惠邦內部平台', by: S.me, at: new Date().toISOString(), version: 2 }; dl('HuiBang_backup_' + dkey() + '.json', JSON.stringify(data), 'application/json'); DB.lastBackup = Date.now(); save(); toast('備份檔已下載，請上傳到公司雲端資料夾'); render(); },
+    migrateLocal: function () {
+      var db = mdb();
+      var localProjs = db.projects.filter(function(p){ return typeof p.id !== 'number'; });
+      var localMtgs = db.meetings.filter(function(m){ return typeof m.id !== 'number'; });
+      if (!localProjs.length && !localMtgs.length) { toast('沒有需要同步的資料'); return; }
+      toast('開始同步…');
+      var pidMap = {}; // old string id → new numeric id
+      var midMap = {};
+      var done = 0, total = localProjs.length + localMtgs.length;
+      function finish(err) {
+        S.f.migrateResult = err ? { err: true, msg: '部分同步失敗：' + err } : { err: false, msg: '同步完成！共同步 ' + total + ' 筆資料' };
+        save(); render();
+      }
+      function migTodos() {
+        var localTodos = db.todos.filter(function(t){ return typeof t.id !== 'number'; });
+        var idx = 0;
+        function next() {
+          if (idx >= localTodos.length) { finish(null); return; }
+          var t = localTodos[idx++];
+          var newPid = pidMap[t.pid] || t.pid;
+          if (typeof newPid !== 'number') { next(); return; }
+          apiCall('POST', '/mtg/todos', { projectId: newPid, assignee: t.who || '', text: t.text, since: t.since || '' }, function(e, j) {
+            if (!e && j && j.data) { var i = db.todos.indexOf(t); if (i >= 0) db.todos[i] = { id: j.data.id, pid: newPid, who: t.who, text: t.text, since: t.since, done: t.done, doneIn: '' }; }
+            next();
+          });
+        }
+        next();
+      }
+      function migMtgs() {
+        var idx = 0;
+        function next() {
+          if (idx >= localMtgs.length) { migTodos(); return; }
+          var m = localMtgs[idx++];
+          apiCall('POST', '/mtg/meetings', { date: m.date, time: m.time || '09:30', place: m.place || '辦公室', topic: m.topic || '', attendees: m.attendees || [] }, function(e, j) {
+            if (!e && j && j.data) {
+              midMap[m.id] = j.data.id;
+              var mi = db.meetings.indexOf(m); if (mi >= 0) db.meetings[mi] = { id: j.data.id, date: m.date, time: m.time, place: m.place, topic: m.topic, attendees: m.attendees, held: m.held, cancelReason: m.cancelReason };
+              // migrate notes for this meeting
+              var oldNotes = db.notes[m.id] || {};
+              Object.keys(oldNotes).forEach(function(oldPid) {
+                var newPid = pidMap[oldPid] || oldPid; if (typeof newPid !== 'number') return;
+                apiCall('PUT', '/mtg/meetings/' + j.data.id + '/notes/' + newPid, { content: oldNotes[oldPid] }, function(){});
+                db.notes[j.data.id] = db.notes[j.data.id] || {}; db.notes[j.data.id][newPid] = oldNotes[oldPid];
+              });
+              delete db.notes[m.id];
+            }
+            next();
+          });
+        }
+        next();
+      }
+      function migProjs() {
+        var idx = 0;
+        function next() {
+          if (idx >= localProjs.length) { migMtgs(); return; }
+          var p = localProjs[idx++];
+          apiCall('POST', '/mtg/projects', { name: p.name, owner: p.owner || '', designer: p.designer || '', status: p.status || '進行中', plan: p.plan || '' }, function(e, j) {
+            if (!e && j && j.data) {
+              pidMap[p.id] = j.data.id;
+              var pi = db.projects.indexOf(p); if (pi >= 0) db.projects[pi] = { id: j.data.id, name: p.name, owner: p.owner, designer: p.designer, status: p.status, plan: p.plan, links: p.links || [] };
+              // migrate links
+              (p.links || []).forEach(function(l) {
+                if (l.id == null) apiCall('POST', '/mtg/projects/' + j.data.id + '/links', { title: l.title, url: l.url }, function(){});
+              });
+            }
+            next();
+          });
+        }
+        next();
+      }
+      migProjs();
+    },
     backupCsv: function () { var rows = [['類型', '姓名', '日期', '上班', '下班', '假別', '時段', '狀態']]; Object.keys(DB.punch).forEach(function (n) { Object.keys(DB.punch[n]).sort().forEach(function (k) { var p = DB.punch[n][k]; rows.push(['打卡', n, k, p.in || '', p.out || '', '', '', (mins(p.in) > WORK_IN ? '遲到' : '') + (p.out && mins(p.out) < WORK_OUT ? '早退' : '')]); }); });
       DB.approvals.filter(function (a) { return a.type === '休假申請'; }).forEach(function (a) { rows.push(['休假', a.from, a.leaveDate, '', '', a.kind, a.span, { pending: '待簽核', approved: '已核准', rejected: '已退回' }[a.status]]); });
       dl('HuiBang_punch_leave_' + dkey() + '.csv', '﻿' + rows.map(function (r) { return r.map(function (c) { return '"' + String(c == null ? '' : c).replace(/"/g, '""') + '"'; }).join(','); }).join('\r\n'), 'text/csv'); toast('已下載 Excel 檔'); },
@@ -1452,17 +1852,67 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   document.addEventListener('input', function (e) {
     var t = e.target;
     if (t.getAttribute('data-log')) { var lid = t.getAttribute('data-log'); var l = DB.logs.filter(function (x) { return x.id == lid; })[0]; if (l) { l[t.getAttribute('data-field')] = t.value; l.ts = Date.now(); clearTimeout(saveT); saveT = setTimeout(function() { save(); var body = { project: l.project, content: l.task, progress: l.progress, qty: l.note }; if (typeof l.id === 'number') { apiCall('PUT', '/logs/' + l.id, body, function(){}); } else if ((l.project||'').trim() || (l.task||'').trim()) { apiCall('POST', '/logs', Object.assign({ date: l.date }, body), function(e,j){ if (!e && j && j.data) { l.id = j.data.id; save(); } }); } }, 500); } return; }
-    if (t.getAttribute('data-mnote')) { var mt = curMtg(); mdb().notes[mt.id] = mdb().notes[mt.id] || {}; mdb().notes[mt.id][t.getAttribute('data-mnote')] = t.value; clearTimeout(saveT); saveT = setTimeout(save, 400); return; }
-    if (t.getAttribute('data-mpf') === 'plan') { mProj(t.getAttribute('data-mp')).plan = t.value; clearTimeout(saveT); saveT = setTimeout(save, 400); return; }
-    if (t.id === 'roomQ') { S.f.roomQ = t.value; var pos = t.selectionStart; render(); var q = document.getElementById('roomQ'); if (q) { q.focus(); q.setSelectionRange(pos, pos); } }
-    if (t.id === 'draft') { S.f['draft_' + S.roomId] = t.value; var typing = /(^|\s)@[^\s@]*$/.test(t.value); if (typing !== !!S.f.atOpen) { S.f.atOpen = typing; var p = t.selectionStart; render(); var d = document.getElementById('draft'); if (d) { d.focus(); d.setSelectionRange(p, p); } } }
+    if (t.getAttribute('data-mnote')) {
+      var mt = curMtg(); var mnPid = t.getAttribute('data-mnote'); var mnVal = t.value;
+      mdb().notes[mt.id] = mdb().notes[mt.id] || {}; mdb().notes[mt.id][mnPid] = mnVal;
+      clearTimeout(saveT); saveT = setTimeout(save, 400);
+      if (typeof mt.id === 'number') {
+        clearTimeout(noteApiT);
+        noteApiT = setTimeout(function() { apiCall('PUT', '/mtg/meetings/' + mt.id + '/notes/' + mnPid, { content: mnVal }, function(){}); }, 800);
+      }
+      return;
+    }
+    if (t.getAttribute('data-mpf') === 'plan') {
+      var mpObj = mProj(t.getAttribute('data-mp')); if (!mpObj) return;
+      mpObj.plan = t.value; clearTimeout(saveT);
+      saveT = setTimeout(function() {
+        save();
+        if (typeof mpObj.id === 'number') apiCall('PUT', '/mtg/projects/' + mpObj.id, { plan: mpObj.plan }, function(){});
+      }, 400);
+      return;
+    }
+    if (t.id === 'roomQ') { S.f.roomQ = t.value; var pos = t.selectionStart; _draw(); var q = document.getElementById('roomQ'); if (q) { q.focus(); q.setSelectionRange(pos, pos); } }
+    if (t.id === 'draft') { S.f['draft_' + S.roomId] = t.value; var typing = /(^|\s)@[^\s@]*$/.test(t.value); if (typing !== !!S.f.atOpen) { S.f.atOpen = typing; var p = t.selectionStart; _draw(); var d = document.getElementById('draft'); if (d) { d.focus(); d.setSelectionRange(p, p); } } }
   });
   document.addEventListener('change', function (e) {
     var t = e.target;
     if (t.getAttribute('data-log')) { var lid2 = t.getAttribute('data-log'); var l = DB.logs.filter(function (x) { return x.id == lid2; })[0]; if (l) { l[t.getAttribute('data-field')] = t.value; save(); if (typeof l.id === 'number') apiCall('PUT', '/logs/' + l.id, { project: l.project, content: l.task, progress: l.progress, qty: l.note }, function(){}); } return; }
-    if (t.getAttribute('data-mp') && t.getAttribute('data-mpf') !== 'plan') { var pid = t.getAttribute('data-mp'), fld = t.getAttribute('data-mpf'); if (fld === 'status' && t.value === '__del') { S.f.pdDel = pid; return render(); } mProj(pid)[fld] = t.value; save(); if (fld === 'status') toast(mProj(pid).name + ' 改為「' + t.value + '」'); render(); return; }
-    if (t.getAttribute('data-mtodo')) { var x = mdb().todos.filter(function (y) { return y.id === t.getAttribute('data-mtodo'); })[0]; if (x) { x.done = t.checked; x.doneIn = t.checked ? curMtg().id : ''; save(); render(); } return; }
-    if (t.getAttribute('data-mtgf')) { curMtg()[t.getAttribute('data-mtgf')] = t.value; save(); render(); return; }
+    if (t.getAttribute('data-mp') && t.getAttribute('data-mpf') !== 'plan') {
+      var mpid = t.getAttribute('data-mp'), mfld = t.getAttribute('data-mpf');
+      if (mfld === 'status' && t.value === '__del') { S.f.pdDel = mpid; return render(); }
+      var mpObj2 = mProj(mpid); if (!mpObj2) return render();
+      mpObj2[mfld] = t.value; save();
+      if (typeof mpObj2.id === 'number') { var mpBody = {}; mpBody[mfld] = t.value; apiCall('PUT', '/mtg/projects/' + mpObj2.id, mpBody, function(){}); }
+      if (mfld === 'status') toast(mpObj2.name + ' 改為「' + t.value + '」');
+      render(); return;
+    }
+    if (t.getAttribute('data-mtodo')) {
+      var mtx = mdb().todos.filter(function (y) { return y.id == t.getAttribute('data-mtodo'); })[0];
+      if (mtx) {
+        mtx.done = t.checked; mtx.doneIn = t.checked ? curMtg().id : ''; save(); render();
+        if (typeof mtx.id === 'number') {
+          var doneBody = { done: mtx.done, doneInMeetingId: mtx.done ? (typeof curMtg().id === 'number' ? curMtg().id : null) : null };
+          apiCall('PUT', '/mtg/todos/' + mtx.id, doneBody, function(){});
+        }
+      }
+      return;
+    }
+    if (t.getAttribute('data-mtgf')) {
+      var mtgObj = curMtg(); var mtgFld = t.getAttribute('data-mtgf');
+      var mtgOldVal = mtgObj[mtgFld];
+      mtgObj[mtgFld] = t.value; save(); render();
+      if (typeof mtgObj.id === 'number') { var mtgBody = {}; mtgBody[mtgFld] = t.value; apiCall('PUT', '/mtg/meetings/' + mtgObj.id, mtgBody, function(){}); }
+      // 日期或時間有變動時自動通知公司群組
+      if ((mtgFld === 'date' || mtgFld === 'time') && t.value && t.value !== mtgOldVal) {
+        var cr5 = DB.rooms.filter(function(r) { return r.company; })[0];
+        if (cr5) {
+          var newDate = mtgObj.date, newTime = mtgObj.time, newPlace = mtgObj.place || '辦公室';
+          if (mtgFld === 'date') notifyAllSync(cr5, '@All 通知：週會時間已更新，改為 ' + mdw(newDate) + '（' + newTime + ' ' + newPlace + '），請注意！');
+          else notifyAllSync(cr5, '@All 通知：' + mdw(newDate) + ' 週會時間調整為 ' + newTime + '，請注意！');
+        }
+      }
+      return;
+    }
     if (t.id === 'mtgSel') { S.f.mtgId = t.value; render(); return; }
     if (t.getAttribute('data-dwassign')) { var d = dw(t.getAttribute('data-dwassign')); if (t.value) { d.status = 1; d.maker = t.value; notify(roomFor(d.room || d.project), '製圖指派給 ' + t.value + '：' + d.project + '「' + d.desc.slice(0, 18) + '」', t.value); save(); render(); if (typeof d.id === 'number') { var assignMId = userIdCache[t.value]; apiCall('PUT', '/draws/' + d.id, { makerId: assignMId || undefined }, function(){}); } } return; }
     if (t.id === 'apType') { keep(); render(); }
@@ -1522,7 +1972,7 @@ html.desk .stat.five { grid-template-columns: repeat(5, 1fr); }
   document.addEventListener('visibilitychange', function () { if (!document.hidden && S.me) checkIp(); });
   if ('serviceWorker' in navigator && location.protocol === 'https:') { navigator.serviceWorker.register('sw.js').catch(function () {}); }
   render();
-  if (S.me) checkIp();
+  if (S.me) { checkIp(); loadUserIds(render); loadMtg(function(){}); loadChat(function(){}); subscribePush(); }
   window.__HB = { DB: DB, S: S, render: render };
 })();
 
