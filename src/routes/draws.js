@@ -65,17 +65,18 @@ router.get('/', requireAuth, async (req, res) => {
 
 // POST /api/draws
 router.post('/', requireAuth, async (req, res) => {
-  const { project, client, applicantId, filedById, due, byTime, qty, description, note, priority } = req.body;
+  const { project, client, applicantId, filedById, makerId, due, byTime, qty, description, note, priority } = req.body;
   if (!project || !due || !description) {
     return res.status(400).json({ data: null, error: '請填寫專案名稱、期望完成日和製圖說明' });
   }
   try {
     const { rows } = await db.query(
-      `INSERT INTO draws (project, client, applicant_id, filed_by_id, due, by_time, qty, description, note, priority)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+      `INSERT INTO draws (project, client, applicant_id, filed_by_id, maker_id, due, by_time, qty, description, note, priority)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
       [project, client || null,
        applicantId || req.user.id,
        filedById   || req.user.id,
+       makerId     || null,
        due, byTime || null, qty || null, description, note || null, priority || '中']
     );
     const draw = await getDraw(rows[0].id);

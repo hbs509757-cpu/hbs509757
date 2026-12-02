@@ -10,6 +10,7 @@ const approvalsRouter = require('./routes/approvals');
 const logsRouter      = require('./routes/logs');
 const drawsRouter     = require('./routes/draws');
 const leaveRouter     = require('./routes/leave');
+const usersRouter     = require('./routes/users');
 
 const app = express();
 
@@ -24,6 +25,7 @@ app.use('/api/approvals', approvalsRouter);
 app.use('/api/logs',      logsRouter);
 app.use('/api/draws',     drawsRouter);
 app.use('/api/leave',     leaveRouter);
+app.use('/api/users',     usersRouter);
 
 app.get('/api/health', (req, res) => {
   res.json({ data: 'ok', error: null, ts: new Date().toISOString() });
