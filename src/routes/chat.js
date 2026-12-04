@@ -121,6 +121,7 @@ router.delete('/rooms/:id', requireAuth, async (req, res) => {
 router.get('/rooms/:id/messages', requireAuth, async (req, res) => {
   const limit = Math.min(100, parseInt(req.query.limit) || 50);
   const before = req.query.before;
+  const after = req.query.after;
   try {
     // 確認成員資格
     const { rows: mem } = await db.query('SELECT 1 FROM room_members WHERE room_id=$1 AND user_id=$2', [req.params.id, req.user.id]);
@@ -135,15 +136,19 @@ router.get('/rooms/:id/messages', requireAuth, async (req, res) => {
     `;
     const params = [req.params.id];
     if (before) { params.push(before); q += ` AND cm.created_at < $${params.length}`; }
-    q += ` ORDER BY cm.created_at DESC LIMIT $${params.length + 1}`;
+    if (after) { params.push(after); q += ` AND cm.created_at > $${params.length}`; }
+    q += after
+      ? ` ORDER BY cm.created_at ASC LIMIT $${params.length + 1}`
+      : ` ORDER BY cm.created_at DESC LIMIT $${params.length + 1}`;
     params.push(limit);
 
     const { rows } = await db.query(q, params);
+    const ordered = after ? rows : rows.reverse();
     res.json({
-      data: rows.reverse().map(m => ({
+      data: ordered.map(m => ({
         id: m.id, type: m.msg_type, text: m.text || '',
         img: m.img_data || null, file: m.file_name ? { name: m.file_name, url: m.file_url } : null,
-        replyTo: m.reply_to || null, recalled: m.is_recalled, sys: m.is_sys,
+        replyTo: m.reply_to || null, recalled: !!m.is_recalled, sys: !!m.is_sys,
         who: m.sender_name || '', t: new Date(m.created_at).getTime(),
       })),
       error: null,
@@ -175,21 +180,27 @@ router.post('/rooms/:id/messages', requireAuth, async (req, res) => {
     );
     const msgId = rows[0].id;
 
-    // 送 Web Push 給有 @mention 的成員
-    if (text) {
-      const mentions = (text.match(/@(\S+)/g) || []).map(m => m.slice(1));
-      if (mentions.length) {
-        try {
-          const { sendPushToUsers } = require('./push');
-          const { rows: mu } = await db.query('SELECT id FROM users WHERE name=ANY($1)', [mentions]);
-          const uids = mu.map(u => u.id).filter(id => id !== req.user.id);
-          if (uids.length) await sendPushToUsers(uids, {
-            title: req.user.name + ' 在「' + req.params.id + '」提到你',
-            body: text.slice(0, 80),
-            tag: 'chat-mention',
+    // 送 Web Push 給所有群組成員（排除發送者）
+    if (!isSys) {
+      try {
+        const { sendPushToUsers } = require('./push');
+        const { rows: roomInfo } = await db.query('SELECT name FROM chat_rooms WHERE id=$1', [req.params.id]);
+        const roomName = roomInfo[0] ? roomInfo[0].name : '專案討論';
+        const { rows: allMem } = await db.query(
+          'SELECT user_id FROM room_members WHERE room_id=$1 AND user_id<>$2',
+          [req.params.id, req.user.id]
+        );
+        const allUids = allMem.map(m => m.user_id);
+        if (allUids.length) {
+          const isImg = !!imgData, isFile = !!fileName;
+          const body = text ? text.slice(0, 80) : (isImg ? '📷 傳送了圖片' : (isFile ? '📎 傳送了檔案' : ''));
+          await sendPushToUsers(allUids, {
+            title: req.user.name + '（' + roomName + '）',
+            body,
+            tag: 'chat-room-' + req.params.id,
           }).catch(() => {});
-        } catch (e) {}
-      }
+        }
+      } catch (e) {}
     }
 
     res.status(201).json({ data: { id: msgId, t: new Date(rows[0].created_at).getTime() }, error: null });
